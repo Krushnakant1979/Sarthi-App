@@ -1,17 +1,66 @@
-# rapido_app
+# Sarthi Mobile App (`Sarthi app`)
 
-A new Flutter project.
+This is the Flutter mobile codebase for **Sarthi**, containing three apps built from one shared project using Android product flavors:
 
-## Getting Started
+- **User (`com.example.rapido_app.user`)** — Book Bike, Auto, Cab, and Parcel rides, track captains live, send SOS alerts, submit support tickets, and rate rides.
+- **Captain (`com.example.rapido_app.captain`)** — Upload KYC documents, share live GPS, accept rides, verify rider OTP, and track earnings.
+- **Admin (`com.example.rapido_app.admin`)** — Approve captains, manage fare pricing, settle captain payouts, and respond to support tickets and SOS alerts.
 
-This project is a starting point for a Flutter application.
+---
 
-A few resources to get you started if this is your first Flutter project:
+## Setup
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+1. Place your `google-services.json` inside `android/app/`.
+2. Create `Sarthi app/.env`:
+   ```env
+   OLA_MAPS_API_KEY=your_ola_maps_key
+   ```
+3. Add `OLA_MAPS_API_KEY=your_ola_maps_key` to `android/local.properties`.
+4. Install dependencies:
+   ```bash
+   flutter pub get
+   ```
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+---
+
+## Running Each App (Debug)
+
+Always match `--flavor` with its `-t` entrypoint file:
+
+```bash
+# User app
+flutter run --flavor user -t lib/main_user.dart
+
+# Captain app
+flutter run --flavor captain -t lib/main_captain.dart
+
+# Admin app
+flutter run --flavor admin -t lib/main_admin.dart
+```
+
+---
+
+## Production Release Builds
+
+Release entrypoints enable **Play Integrity** App Check (`env: 'prod'`):
+
+```bash
+flutter build apk --release --flavor user -t lib/main_prod.dart
+flutter build apk --release --flavor captain -t lib/main_captain_prod.dart
+flutter build apk --release --flavor admin -t lib/main_admin_prod.dart
+```
+
+---
+
+## Verification & Firebase Rules
+
+Run static checks and unit/widget tests:
+```bash
+flutter analyze
+flutter test
+```
+
+Deploy Firestore & Realtime Database security rules:
+```bash
+firebase deploy --only firestore:rules,database --project rapido-app-8745a
+```
