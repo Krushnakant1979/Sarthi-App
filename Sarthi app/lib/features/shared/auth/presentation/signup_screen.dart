@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'auth_providers.dart';
 import '../domain/app_user.dart';
+import '../domain/auth_validators.dart';
 import '../../../../app/app_config.dart';
 
 class SignupScreen extends ConsumerStatefulWidget {
@@ -32,6 +34,12 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
   }
 
   Future<void> _signup() async {
+    final appType = ref.read(appConfigProvider).appType;
+    if (appType == AppType.admin) {
+      setState(() => _errorMessage = 'Admin accounts cannot be self-registered.');
+      return;
+    }
+
     final name = _nameController.text.trim();
     final email = _emailController.text.trim();
     final phone = _phoneController.text.trim();
@@ -41,12 +49,19 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
       setState(() => _errorMessage = 'Please enter your name');
       return;
     }
-    if (email.isEmpty || !email.contains('@')) {
-      setState(() => _errorMessage = 'Please enter a valid email address');
+    final emailError = AuthValidators.validateEmail(email);
+    if (emailError != null) {
+      setState(() => _errorMessage = emailError);
       return;
     }
-    if (password.length < 6) {
-      setState(() => _errorMessage = 'Password must be at least 6 characters');
+    final phoneError = AuthValidators.validateOptionalPhone(phone);
+    if (phoneError != null) {
+      setState(() => _errorMessage = phoneError);
+      return;
+    }
+    final passwordError = AuthValidators.validateStrongPassword(password);
+    if (passwordError != null) {
+      setState(() => _errorMessage = passwordError);
       return;
     }
 
@@ -65,7 +80,6 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
       );
 
       if (cred.user != null) {
-        final appType = ref.read(appConfigProvider).appType;
         final role = appType == AppType.captain ? 'captain' : 'user';
 
         final appUser = AppUser(
@@ -76,19 +90,35 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
           createdAt: DateTime.now(),
           phone: phone.isNotEmpty ? phone : null,
         );
-        await ref.read(userRepositoryProvider).createUser(appUser);
+        await ref.read(userRepositoryProvider).createUserIfAbsent(appUser);
         ref.invalidate(currentUserProvider);
       }
 
       if (mounted) {
         final currentApp = ref.read(appConfigProvider).appType;
-        if (currentApp == AppType.admin) {
-          context.go('/admin');
-        } else if (currentApp == AppType.captain) {
+        if (currentApp == AppType.captain) {
           context.go('/captain');
         } else {
           context.go('/');
         }
+      }
+    } on FirebaseAuthException catch (e) {
+      if (mounted) {
+        setState(() {
+          switch (e.code) {
+            case 'email-already-in-use':
+              _errorMessage = 'An account already exists for this email.';
+              break;
+            case 'weak-password':
+              _errorMessage = 'Please choose a stronger password.';
+              break;
+            case 'invalid-email':
+              _errorMessage = 'Enter a valid email address.';
+              break;
+            default:
+              _errorMessage = e.message ?? e.toString();
+          }
+        });
       }
     } catch (e) {
       if (mounted) {
@@ -206,7 +236,7 @@ class _SignupScreenState extends ConsumerState<SignupScreen> {
                     const SizedBox(width: 8),
                     const Expanded(
                       child: Text(
-                        'Use at least 6 characters for your password.',
+                        'Use at least 8 characters with letters and numbers.',
                         style: TextStyle(color: Color(0xFF064E3B), fontSize: 12),
                       ),
                     ),

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:go_router/go_router.dart';
+import '../../../shared/auth/presentation/auth_providers.dart';
 import '../captain_providers.dart';
 
 class CaptainDrawer extends ConsumerWidget {
@@ -149,7 +150,7 @@ class CaptainDrawer extends ConsumerWidget {
                             .read(captainRepositoryProvider)
                             .setAvailability(uid, false);
                       }
-                      await FirebaseAuth.instance.signOut();
+                      await ref.read(authRepositoryProvider).signOut();
                     },
                     child: Container(
                       width: double.infinity,

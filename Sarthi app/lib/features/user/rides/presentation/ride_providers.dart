@@ -44,12 +44,71 @@ final captainLiveLocationProvider =
 // Provides the live location of the captain assigned to the current user's active ride
 final assignedCaptainLocationProvider =
     Provider<AsyncValue<Map<String, dynamic>?>>((ref) {
-      final activeRide = ref.watch(activeRideProvider).value;
-      final captainId = activeRide?['assignedCaptainId'] as String?;
-      if (captainId == null) {
+      final currentRideData =
+          ref.watch(currentRideStreamProvider).valueOrNull?.data();
+      final activeRideData = ref.watch(activeRideProvider).valueOrNull;
+
+      final rawStatus = (currentRideData?['status'] as String?) ??
+          (activeRideData?['status'] as String?);
+      final status = rawStatus?.toLowerCase().trim();
+
+      // Only track during accepted, arriving, arrived, and in_progress stages
+      const trackingStatuses = {
+        'accepted',
+        'arriving',
+        'arrived',
+        'in_progress',
+        'started',
+        'picked_up',
+        'active',
+      };
+
+      if (status == null || !trackingStatuses.contains(status)) {
         return const AsyncValue.data(null);
       }
-      return ref.watch(captainLiveLocationProvider(captainId));
+
+      final captainId = (currentRideData?['assignedCaptainId'] as String?) ??
+          (currentRideData?['captainId'] as String?) ??
+          (activeRideData?['assignedCaptainId'] as String?) ??
+          (activeRideData?['captainId'] as String?);
+
+      if (captainId == null || captainId.isEmpty) {
+        return const AsyncValue.data(null);
+      }
+
+      // Requirement 3: Use the vehicle type associated with the accepted ride request
+      // as the source of truth for selecting the marker icon.
+      final rideVehicleType = (currentRideData?['vehicleType'] as String?) ??
+          (activeRideData?['vehicleType'] as String?) ??
+          'bike';
+
+      final captainLiveAsync = ref.watch(captainLiveLocationProvider(captainId));
+
+      return captainLiveAsync.whenData((loc) {
+        final lat = (loc?['lat'] as num?)?.toDouble() ??
+            (loc?['latitude'] as num?)?.toDouble() ??
+            (currentRideData?['captainLat'] as num?)?.toDouble() ??
+            (activeRideData?['captainLat'] as num?)?.toDouble();
+        final lng = (loc?['lng'] as num?)?.toDouble() ??
+            (loc?['longitude'] as num?)?.toDouble() ??
+            (currentRideData?['captainLng'] as num?)?.toDouble() ??
+            (activeRideData?['captainLng'] as num?)?.toDouble();
+        if (lat == null || lng == null) return null;
+
+        final heading = (loc?['heading'] as num?)?.toDouble() ??
+            (loc?['bearing'] as num?)?.toDouble() ??
+            0.0;
+
+        return {
+          ...?loc,
+          'lat': lat,
+          'lng': lng,
+          'heading': heading,
+          'vehicleType': rideVehicleType, // Enforce accepted ride request vehicle type!
+          'captainId': captainId,
+          'rideStatus': rawStatus ?? status,
+        };
+      });
     });
 
 class NearbyCaptainsQuery {

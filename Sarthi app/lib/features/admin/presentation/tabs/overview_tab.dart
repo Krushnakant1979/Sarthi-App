@@ -882,15 +882,25 @@ class _OverviewTabState extends ConsumerState<OverviewTab>
       child: InkWell(
         onTap: () {}, // Add specific route based on activity type if needed
         borderRadius: BorderRadius.circular(16),
-        child: IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SizedBox(width: 16),
-              Column(
-                children: [
-                  SizedBox(height: 20),
-                  Container(
+        child: Stack(
+          children: [
+            if (!isLast)
+              Positioned(
+                left: 29.25,
+                top: 52,
+                bottom: 4,
+                child: Container(
+                  width: 1.5,
+                  color: AdminColors.border.withValues(alpha: 0.5),
+                ),
+              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(width: 16),
+                Padding(
+                  padding: EdgeInsets.only(top: 20, bottom: isLast ? 20 : 0),
+                  child: Container(
                     padding: const EdgeInsets.all(6),
                     decoration: BoxDecoration(
                       color: (act['color'] as Color).withValues(alpha: 0.1),
@@ -902,75 +912,66 @@ class _OverviewTabState extends ConsumerState<OverviewTab>
                       size: 16,
                     ),
                   ),
-                  if (!isLast)
-                    Expanded(
-                      child: Container(
-                        width: 1.5,
-                        color: AdminColors.border.withValues(alpha: 0.5),
-                        margin: const EdgeInsets.symmetric(vertical: 4),
-                      ),
-                    ),
-                  if (isLast) SizedBox(height: 20),
-                ],
-              ),
-              SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(height: 20),
-                    Text(
-                      act['title'] as String,
-                      style: GoogleFonts.inter(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 12,
-                        color: AdminColors.textPrimary,
-                      ),
-                    ),
-                    SizedBox(height: 4),
-                    Text(
-                      act['desc'] as String,
-                      style: GoogleFonts.inter(
-                        color: AdminColors.textSecondary,
-                        fontSize: 11,
-                      ),
-                    ),
-                    SizedBox(height: 20),
-                    const Spacer(),
-                    if (!isLast)
-                      const Divider(height: 1, color: AdminColors.border),
-                  ],
                 ),
-              ),
-              Column(
-                mainAxisAlignment: MainAxisAlignment.start,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  SizedBox(height: 22),
-                  Row(
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      const SizedBox(height: 20),
                       Text(
-                        _timeAgo(act['time'] as DateTime),
+                        act['title'] as String,
                         style: GoogleFonts.inter(
-                          color: AdminColors.textSecondary,
-                          fontSize: 9,
-                          fontWeight: FontWeight.w600,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12,
+                          color: AdminColors.textPrimary,
                         ),
                       ),
-                      SizedBox(width: 6),
-                      const Icon(
-                        Icons.chevron_right_rounded,
-                        size: 14,
-                        color: AdminColors.textSecondary,
+                      const SizedBox(height: 4),
+                      Text(
+                        act['desc'] as String,
+                        style: GoogleFonts.inter(
+                          color: AdminColors.textSecondary,
+                          fontSize: 11,
+                        ),
                       ),
+                      const SizedBox(height: 20),
+                      if (!isLast)
+                        const Divider(height: 1, color: AdminColors.border),
                     ],
                   ),
-                ],
-              ),
-              SizedBox(width: 12),
-            ],
-          ),
+                ),
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    const SizedBox(height: 22),
+                    Row(
+                      children: [
+                        Text(
+                          _timeAgo(act['time'] as DateTime),
+                          style: GoogleFonts.inter(
+                            color: AdminColors.textSecondary,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        const Icon(
+                          Icons.chevron_right_rounded,
+                          size: 14,
+                          color: AdminColors.textSecondary,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(width: 12),
+              ],
+            ),
+          ],
         ),
       ),
     );

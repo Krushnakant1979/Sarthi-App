@@ -11,6 +11,7 @@ import android.widget.FrameLayout
 import com.ola.mapsdk.interfaces.OlaMapCallback
 import com.ola.mapsdk.model.OlaCircleOptions
 import com.ola.mapsdk.model.OlaLatLng
+import com.ola.mapsdk.model.OlaMarkerOptions
 import com.ola.mapsdk.utils.PolylineDecoder
 import com.ola.mapsdk.view.Circle
 import com.ola.mapsdk.view.Marker
@@ -87,6 +88,19 @@ class OlaMapPlatformView(
     private var pendingPolylineColor: String? = null
     private var pendingPadding: IntArray? = null
     private var pendingNearbyVehicles: List<Map<String, Any>>? = null
+
+    private class ActiveCaptainEntry(
+        var lat: Double,
+        var lng: Double,
+        var heading: Double,
+        var vehicleType: String,
+        var marker: MlMarker? = null,
+        var olaMarker: Marker? = null,
+        var animator: ValueAnimator? = null
+    )
+
+    private var activeCaptainEntry: ActiveCaptainEntry? = null
+    private var pendingCaptainLocation: Map<String, Any>? = null
 
     private class NearbyVehicleEntry(
         val id: String,
@@ -186,6 +200,15 @@ class OlaMapPlatformView(
             override fun onMapReady(map: OlaMap) {
                 olaMap = map
 
+                // Immediately apply queued captain location on native olaMap ready
+                pendingCaptainLocation?.let { cap ->
+                    val cLat = (cap["lat"] as? Number)?.toDouble() ?: 0.0
+                    val cLng = (cap["lng"] as? Number)?.toDouble() ?: 0.0
+                    val cHeading = (cap["heading"] as? Number)?.toDouble() ?: 0.0
+                    val cType = (cap["vehicleType"] as? String) ?: "bike"
+                    updateCaptainLocationOnMap(cLat, cLng, cHeading, cType)
+                }
+
                 try {
                     olaMapView?.let { mapView ->
                         val field = mapView.javaClass.getDeclaredField("mapLibreMapView")
@@ -238,6 +261,16 @@ class OlaMapPlatformView(
                                 pendingNearbyVehicles?.let { vehs ->
                                     updateNearbyVehiclesOnMap(vehs)
                                     pendingNearbyVehicles = null
+                                }
+
+                                // Apply pending captain location if queued
+                                pendingCaptainLocation?.let { cap ->
+                                    val cLat = (cap["lat"] as? Number)?.toDouble() ?: 0.0
+                                    val cLng = (cap["lng"] as? Number)?.toDouble() ?: 0.0
+                                    val cHeading = (cap["heading"] as? Number)?.toDouble() ?: 0.0
+                                    val cType = (cap["vehicleType"] as? String) ?: "bike"
+                                    updateCaptainLocationOnMap(cLat, cLng, cHeading, cType)
+                                    pendingCaptainLocation = null
                                 }
 
                                 mapLibre.addOnCameraMoveListener {
@@ -392,9 +425,48 @@ class OlaMapPlatformView(
         }
     }
 
-    private fun drawCaptainMarker(position: OlaLatLng) {
-        val map = olaMap ?: return
+    private fun normalizeVehicleType(type: String?): String {
+        if (type == null) return "bike"
+        val t = type.lowercase().trim()
+        return when {
+            t.contains("auto") || t.contains("rickshaw") -> "auto"
+            t.contains("cab") || t.contains("car") || t.contains("taxi") || t.contains("sedan") || t.contains("suv") -> "cab"
+            t.contains("parcel") || t.contains("delivery") || t.contains("package") || t.contains("courier") -> "parcel"
+            else -> "bike"
+        }
+    }
 
+    private fun calculateBearing(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val phi1 = Math.toRadians(lat1)
+        val phi2 = Math.toRadians(lat2)
+        val deltaLambda = Math.toRadians(lng2 - lng1)
+        val y = Math.sin(deltaLambda) * Math.cos(phi2)
+        val x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(deltaLambda)
+        val theta = Math.atan2(y, x)
+        return (Math.toDegrees(theta) + 360.0) % 360.0
+    }
+
+    private fun drawCaptainMarker(position: OlaLatLng) {
+        updateCaptainLocationOnMap(position.latitude, position.longitude, 0.0, "bike")
+    }
+
+    private fun updateCaptainLocationOnMap(lat: Double, lng: Double, heading: Double, vehicleType: String) {
+        val normType = normalizeVehicleType(vehicleType)
+        val map = olaMap
+        val mapLibre = mapLibreMap
+
+        if (map == null && mapLibre == null) {
+            pendingCaptainLocation = mapOf(
+                "lat" to lat,
+                "lng" to lng,
+                "heading" to heading,
+                "vehicleType" to normType
+            )
+            return
+        }
+        pendingCaptainLocation = null
+
+        // Clean up legacy circle/marker if present
         try { captainMarker?.removeMarker() } catch (_: Exception) {}
         captainMarker = null
         safeRemoveCircle(captainNativeCircle)
@@ -402,25 +474,145 @@ class OlaMapPlatformView(
         captainNativeCircle = null
         captainInnerCircle = null
 
-        try {
-            val outerOptions = OlaCircleOptions.Builder()
-                .setOlaLatLng(position)
-                .setRadius(10.0f)
-                .setColorHexCode("#22C55E")
-                .setCircleOpacity(1.0f)
-                .build()
-            captainNativeCircle = map.addCircle(outerOptions)
+        val existing = activeCaptainEntry
+        if (existing != null && (existing.olaMarker != null || existing.marker != null)) {
+            val fromLat = existing.lat
+            val fromLng = existing.lng
+            val fromHeading = existing.heading
+            val toLat = lat
+            val toLng = lng
+            var toHeading = heading
 
-            val innerOptions = OlaCircleOptions.Builder()
-                .setOlaLatLng(position)
-                .setRadius(5.0f)
-                .setColorHexCode("#FFFFFF")
-                .setCircleOpacity(1.0f)
-                .build()
-            captainInnerCircle = map.addCircle(innerOptions)
-        } catch (e: Exception) {
-            Log.e("OlaMap", "drawCaptainMarker error", e)
+            val moved = Math.abs(fromLat - toLat) > 0.000005 || Math.abs(fromLng - toLng) > 0.000005
+            if (toHeading == 0.0 && moved) {
+                toHeading = calculateBearing(fromLat, fromLng, toLat, toLng)
+            } else if (toHeading == 0.0 && fromHeading != 0.0) {
+                toHeading = fromHeading
+            }
+
+            val typeChanged = existing.vehicleType != normType
+            val turned = Math.abs(fromHeading - toHeading) > 3.0
+
+            if (typeChanged) {
+                existing.vehicleType = normType
+                val newBaseBmp = getBaseVehicleBitmap(normType)
+                try { existing.olaMarker?.updateIconBitmap(newBaseBmp) } catch (_: Exception) {}
+                try { existing.marker?.icon = getVehicleIcon(normType, toHeading) } catch (_: Exception) {}
+            }
+
+            existing.animator?.cancel()
+
+            if (moved) {
+                if (turned && !typeChanged) {
+                    try { existing.marker?.icon = getVehicleIcon(normType, toHeading) } catch (_: Exception) {}
+                    try { existing.olaMarker?.updateIconRotation(toHeading.toFloat()) } catch (_: Exception) {}
+                }
+
+                val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 650
+                    interpolator = AccelerateDecelerateInterpolator()
+                    addUpdateListener { va ->
+                        val f = va.animatedFraction
+                        val cLat = fromLat + (toLat - fromLat) * f
+                        val cLng = fromLng + (toLng - fromLng) * f
+                        try { existing.marker?.position = LatLng(cLat, cLng) } catch (_: Exception) {}
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            try { existing.marker?.position = LatLng(toLat, toLng) } catch (_: Exception) {}
+                            try { existing.olaMarker?.setPosition(OlaLatLng(toLat, toLng, 0.0)) } catch (_: Exception) {}
+                            if (turned || typeChanged) {
+                                try { existing.marker?.icon = getVehicleIcon(normType, toHeading) } catch (_: Exception) {}
+                                try { existing.olaMarker?.updateIconRotation(toHeading.toFloat()) } catch (_: Exception) {}
+                            }
+                        }
+                    })
+                }
+                existing.animator = animator
+                existing.lat = toLat
+                existing.lng = toLng
+                existing.heading = toHeading
+                animator.start()
+            } else if (turned || typeChanged) {
+                existing.heading = toHeading
+                try { existing.marker?.icon = getVehicleIcon(normType, toHeading) } catch (_: Exception) {}
+                try { existing.olaMarker?.updateIconRotation(toHeading.toFloat()) } catch (_: Exception) {}
+            }
+        } else {
+            try {
+                existing?.animator?.cancel()
+
+                var newMlMarker: MlMarker? = null
+                if (mapLibre != null) {
+                    try {
+                        val icon = getVehicleIcon(normType, heading)
+                        newMlMarker = mapLibre.addMarker(
+                            MarkerOptions()
+                                .position(LatLng(lat, lng))
+                                .icon(icon)
+                        )
+                    } catch (e: Exception) {
+                        Log.e("OlaMap", "Error adding MapLibre captain marker: $e")
+                    }
+                }
+
+                var newOlaMarker: Marker? = null
+                if (newMlMarker == null && map != null) {
+                    try {
+                        val baseBmp = getBaseVehicleBitmap(normType)
+                        val options = OlaMarkerOptions.Builder()
+                            .setMarkerId("captain_live_marker")
+                            .setPosition(OlaLatLng(lat, lng, 0.0))
+                            .setIconBitmap(baseBmp)
+                            .setIconRotation(heading.toFloat())
+                            .setIsIconClickable(false)
+                            .build()
+                        newOlaMarker = map.addMarker(options)
+                    } catch (e: Exception) {
+                        Log.e("OlaMap", "Error adding native OlaMarker for captain: $e")
+                    }
+                }
+
+                if (newMlMarker != null || newOlaMarker != null) {
+                    activeCaptainEntry = ActiveCaptainEntry(
+                        lat = lat,
+                        lng = lng,
+                        heading = heading,
+                        vehicleType = normType,
+                        marker = newMlMarker,
+                        olaMarker = newOlaMarker
+                    )
+                } else {
+                    activeCaptainEntry = null
+                    pendingCaptainLocation = mapOf(
+                        "lat" to lat,
+                        "lng" to lng,
+                        "heading" to heading,
+                        "vehicleType" to normType
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e("OlaMap", "Error creating active captain marker: $e")
+            }
         }
+    }
+
+    private fun clearCaptainMarkerFromMap() {
+        pendingCaptainLocation = null
+        pendingCaptainPosition = null
+        activeCaptainEntry?.animator?.cancel()
+        try { activeCaptainEntry?.olaMarker?.removeMarker() } catch (_: Exception) {}
+        activeCaptainEntry?.marker?.let { m ->
+            try { mapLibreMap?.removeMarker(m) } catch (_: Exception) {}
+        }
+        activeCaptainEntry = null
+
+        try { captainMarker?.removeMarker() } catch (_: Exception) {}
+        captainMarker = null
+        safeRemoveCircle(captainNativeCircle)
+        safeRemoveCircle(captainInnerCircle)
+        captainNativeCircle = null
+        captainInnerCircle = null
     }
 
     private fun drawUserLiveMarker(position: OlaLatLng) {
@@ -484,12 +676,7 @@ class OlaMapPlatformView(
     // ── Nearby Vehicles Dynamic Rendering & Animation ───────────────────────
 
     private fun getBaseVehicleBitmap(type: String): Bitmap {
-        val norm = when (type.lowercase().trim()) {
-            "auto" -> "auto"
-            "cab", "car" -> "cab"
-            "parcel" -> "parcel"
-            else -> "bike"
-        }
+        val norm = normalizeVehicleType(type)
         baseVehicleBitmaps[norm]?.let { return it }
 
         val resName = "veh_$norm"
@@ -516,7 +703,7 @@ class OlaMapPlatformView(
         }
 
         val density = context.resources.displayMetrics.density
-        val targetPx = (46 * density).toInt().coerceAtLeast(64)
+        val targetPx = (48 * density).toInt().coerceAtLeast(64)
         val scaled = Bitmap.createScaledBitmap(bmp, targetPx, targetPx, true)
         baseVehicleBitmaps[norm] = scaled
         return scaled
@@ -524,16 +711,16 @@ class OlaMapPlatformView(
 
     private fun createFallbackVehicleBitmap(norm: String): Bitmap {
         val density = context.resources.displayMetrics.density
-        val size = (46 * density).toInt().coerceAtLeast(64)
+        val size = (48 * density).toInt().coerceAtLeast(64)
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         paint.color = Color.parseColor("#33000000")
-        canvas.drawCircle(size / 2f, size / 2f + 2f, size * 0.42f, paint)
+        canvas.drawCircle(size / 2f, size / 2f + 2f, size * 0.44f, paint)
 
         paint.color = Color.WHITE
-        canvas.drawCircle(size / 2f, size / 2f, size * 0.40f, paint)
+        canvas.drawCircle(size / 2f, size / 2f, size * 0.42f, paint)
 
         val borderColor = when (norm) {
             "auto" -> Color.parseColor("#D97706")
@@ -544,18 +731,24 @@ class OlaMapPlatformView(
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 3f * density
         paint.color = borderColor
-        canvas.drawCircle(size / 2f, size / 2f, size * 0.40f, paint)
+        canvas.drawCircle(size / 2f, size / 2f, size * 0.42f, paint)
+
+        paint.style = Paint.Style.FILL
+        paint.color = borderColor
+        val path = android.graphics.Path().apply {
+            moveTo(size / 2f, size * 0.22f)
+            lineTo(size * 0.65f, size * 0.68f)
+            lineTo(size / 2f, size * 0.56f)
+            lineTo(size * 0.35f, size * 0.68f)
+            close()
+        }
+        canvas.drawPath(path, paint)
 
         return bmp
     }
 
     private fun getVehicleIcon(vehicleType: String, heading: Double): Icon {
-        val norm = when (vehicleType.lowercase().trim()) {
-            "auto" -> "auto"
-            "cab", "car" -> "cab"
-            "parcel" -> "parcel"
-            else -> "bike"
-        }
+        val norm = normalizeVehicleType(vehicleType)
         val quantizedHeading = ((Math.round(heading / 5.0) * 5) % 360).toInt()
         val cacheKey = "$norm-$quantizedHeading"
         vehicleIconCache[cacheKey]?.let { return it }
@@ -714,6 +907,7 @@ class OlaMapPlatformView(
 
     override fun dispose() {
         try {
+            clearCaptainMarkerFromMap()
             clearNearbyVehiclesFromMap()
             olaMapView?.onPause()
             olaMapView?.onStop()
@@ -730,11 +924,11 @@ class OlaMapPlatformView(
         when (call.method) {
 
             "moveCamera" -> {
-                val lat  = call.argument<Double>("lat")  ?: 0.0
-                val lng  = call.argument<Double>("lng")  ?: 0.0
-                val zoom = call.argument<Double>("zoom") ?: 16.0
-                val bearing = call.argument<Double>("bearing")
-                val tilt = call.argument<Double>("tilt")
+                val lat  = (call.argument<Any>("lat") as? Number)?.toDouble()  ?: 0.0
+                val lng  = (call.argument<Any>("lng") as? Number)?.toDouble()  ?: 0.0
+                val zoom = (call.argument<Any>("zoom") as? Number)?.toDouble() ?: 16.0
+                val bearing = (call.argument<Any>("bearing") as? Number)?.toDouble()
+                val tilt = (call.argument<Any>("tilt") as? Number)?.toDouble()
 
                 if (olaMap != null) {
                     moveCameraTo(lat, lng, zoom, bearing, tilt)
@@ -749,10 +943,10 @@ class OlaMapPlatformView(
             }
 
             "setPadding" -> {
-                val top = call.argument<Double>("top") ?: 0.0
-                val left = call.argument<Double>("left") ?: 0.0
-                val bottom = call.argument<Double>("bottom") ?: 0.0
-                val right = call.argument<Double>("right") ?: 0.0
+                val top = (call.argument<Any>("top") as? Number)?.toDouble() ?: 0.0
+                val left = (call.argument<Any>("left") as? Number)?.toDouble() ?: 0.0
+                val bottom = (call.argument<Any>("bottom") as? Number)?.toDouble() ?: 0.0
+                val right = (call.argument<Any>("right") as? Number)?.toDouble() ?: 0.0
                 val density = context.resources.displayMetrics.density
 
                 padLeft = (left * density).toInt()
@@ -784,10 +978,10 @@ class OlaMapPlatformView(
             }
 
             "fitBounds" -> {
-                val lat1 = call.argument<Double>("lat1") ?: 0.0
-                val lng1 = call.argument<Double>("lng1") ?: 0.0
-                val lat2 = call.argument<Double>("lat2") ?: 0.0
-                val lng2 = call.argument<Double>("lng2") ?: 0.0
+                val lat1 = (call.argument<Any>("lat1") as? Number)?.toDouble() ?: 0.0
+                val lng1 = (call.argument<Any>("lng1") as? Number)?.toDouble() ?: 0.0
+                val lat2 = (call.argument<Any>("lat2") as? Number)?.toDouble() ?: 0.0
+                val lng2 = (call.argument<Any>("lng2") as? Number)?.toDouble() ?: 0.0
 
                 if (olaMap != null) {
                     try {
@@ -864,8 +1058,8 @@ class OlaMapPlatformView(
             }
 
             "updateUserLocation" -> {
-                val lat = call.argument<Double>("lat")
-                val lng = call.argument<Double>("lng")
+                val lat = (call.argument<Any>("lat") as? Number)?.toDouble()
+                val lng = (call.argument<Any>("lng") as? Number)?.toDouble()
                 if (lat != null && lng != null) {
                     val pos = OlaLatLng(lat, lng, 0.0)
                     drawUserLiveMarker(pos)
@@ -892,19 +1086,17 @@ class OlaMapPlatformView(
             }
 
             "addMarker" -> {
-                val lat = call.argument<Double>("lat") ?: 0.0
-                val lng = call.argument<Double>("lng") ?: 0.0
+                val lat = (call.argument<Any>("lat") as? Number)?.toDouble() ?: 0.0
+                val lng = (call.argument<Any>("lng") as? Number)?.toDouble() ?: 0.0
                 val isPickup = call.argument<Boolean>("isPickup") ?: false
                 val isCaptain = call.argument<Boolean>("isCaptain") ?: false
+                val heading = (call.argument<Any>("heading") as? Number)?.toDouble() ?: 0.0
+                val vehicleType = call.argument<String>("vehicleType") ?: "bike"
 
                 try {
                     val pos = OlaLatLng(lat, lng, 0.0)
                     if (isCaptain) {
-                        if (olaMap != null) {
-                            drawCaptainMarker(pos)
-                        } else {
-                            pendingCaptainPosition = pos
-                        }
+                        updateCaptainLocationOnMap(lat, lng, heading, vehicleType)
                     } else if (!isPickup) {
                         if (olaMap != null) {
                             drawDestinationFlag(pos)
@@ -921,6 +1113,30 @@ class OlaMapPlatformView(
                     result.success(true)
                 } catch (e: Exception) {
                     Log.e("OlaMap", "addMarker error", e)
+                    result.success(false)
+                }
+            }
+
+            "updateCaptainLocation" -> {
+                val lat = (call.argument<Any>("lat") as? Number)?.toDouble() ?: 0.0
+                val lng = (call.argument<Any>("lng") as? Number)?.toDouble() ?: 0.0
+                val heading = (call.argument<Any>("heading") as? Number)?.toDouble() ?: 0.0
+                val vehicleType = call.argument<String>("vehicleType") ?: "bike"
+                try {
+                    updateCaptainLocationOnMap(lat, lng, heading, vehicleType)
+                    result.success(true)
+                } catch (e: Exception) {
+                    Log.e("OlaMap", "updateCaptainLocation error", e)
+                    result.success(false)
+                }
+            }
+
+            "clearCaptainMarker" -> {
+                try {
+                    clearCaptainMarkerFromMap()
+                    result.success(true)
+                } catch (e: Exception) {
+                    Log.e("OlaMap", "clearCaptainMarker error", e)
                     result.success(false)
                 }
             }
@@ -973,7 +1189,7 @@ class OlaMapPlatformView(
                 try {
                     pickupMarker?.removeMarker()
                     destMarker?.removeMarker()
-                    captainMarker?.removeMarker()
+                    // Captain marker is preserved across clearRoute calls (cleared only on ride cancel/completion)
 
                     val mapLibre = mapLibreMap
                     if (mapLibre != null) {
@@ -985,20 +1201,15 @@ class OlaMapPlatformView(
                     safeRemoveCircle(destInnerCircle)
                     safeRemoveCircle(pickupNativeCircle)
                     safeRemoveCircle(pickupInnerCircle)
-                    safeRemoveCircle(captainNativeCircle)
-                    safeRemoveCircle(captainInnerCircle)
                     clearNearbyVehiclesFromMap()
                 } catch (_: Exception) {}
 
                 pickupMarker = null
                 destMarker = null
-                captainMarker = null
                 destNativeCircle = null
                 destInnerCircle = null
                 pickupNativeCircle = null
                 pickupInnerCircle = null
-                captainNativeCircle = null
-                captainInnerCircle = null
                 mlActivePolylineCasing = null
                 mlActivePolyline = null
 

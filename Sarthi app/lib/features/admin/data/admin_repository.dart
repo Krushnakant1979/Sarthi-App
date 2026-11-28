@@ -1,11 +1,57 @@
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_database/firebase_database.dart' hide Query, Transaction;
 import '../../shared/auth/domain/app_user.dart';
 
 class AdminRepository {
+  static const int maxRidesPerSettlementTx = 450;
+
+  /// Enforces optimistic locking on fare rules by checking [expectedVersion]
+  /// against the persisted [currentVersion] inside a transaction.
+  static int resolveNextPricingVersion({
+    required int currentVersion,
+    int? expectedVersion,
+  }) {
+    if (expectedVersion != null && currentVersion != expectedVersion) {
+      throw StateError(
+        'Pricing rules were modified by another admin (version $currentVersion). Please reload before saving.',
+      );
+    }
+    return currentVersion + 1;
+  }
+
+  /// Validates that a ride document can be settled for [expectedCaptainId]
+  /// and has not already been paid out.
+  static void validateSettlementRide(
+    Map<String, dynamic>? rideData, {
+    required String rideId,
+    required String expectedCaptainId,
+  }) {
+    if (rideData == null) {
+      throw StateError('Ride $rideId no longer exists.');
+    }
+    final assignedCaptainId =
+        (rideData['assignedCaptainId'] ?? rideData['captainId'])?.toString();
+    if (assignedCaptainId != expectedCaptainId) {
+      throw StateError('Ride $rideId does not belong to captain $expectedCaptainId.');
+    }
+    if (rideData['status'] != 'completed') {
+      throw StateError('Ride $rideId is not in completed status.');
+    }
+    if (rideData['isSettled'] == true) {
+      throw StateError('One or more rides have already been settled.');
+    }
+  }
+
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseAuth _auth = FirebaseAuth.instance;
+  late final FirebaseDatabase _rtdb = FirebaseDatabase.instanceFor(
+    app: Firebase.app(),
+    databaseURL:
+        'https://rapido-app-8745a-default-rtdb.asia-southeast1.firebasedatabase.app',
+  );
 
   Stream<List<AppUser>> streamAllUsers() {
     return _firestore.collection('users').snapshots().map((snapshot) {
@@ -126,54 +172,63 @@ class AdminRepository {
     double surgeMultiplier,
     String? surgeReason,
     DateTime? surgeStartAt,
-    DateTime? surgeEndAt,
-  ) async {
-    final payload = {
-      'baseFare': baseFare,
-      'base': baseFare,
-      'includedDistanceKm': includedDistanceKm,
-      'includedDistance': includedDistanceKm,
-      'perKm': perKm,
-      'perKmFare': perKm,
-      'perMin': perMin,
-      'perMinuteFare': perMin,
-      'minimumFare': minimumFare,
-      'freeWaitingMinutes': freeWaitingMinutes,
-      'freeWaitingTime': freeWaitingMinutes,
-      'waitingPerMin': waitingPerMin,
-      'waitingChargePerMin': waitingPerMin,
-      'surgeEnabled': surgeEnabled,
-      'dynamicPricingEnabled': surgeEnabled,
-      'surgeMultiplier': surgeMultiplier,
-      'surgeReason': surgeReason,
-      'surgeStartAt': surgeStartAt != null
-          ? Timestamp.fromDate(surgeStartAt)
-          : null,
-      'surgeEndAt': surgeEndAt != null ? Timestamp.fromDate(surgeEndAt) : null,
-      'pricingVersion': FieldValue.increment(1),
-      'updatedAt': FieldValue.serverTimestamp(),
-      'updatedBy': _auth.currentUser?.uid ?? 'unknown',
-    };
-    await _firestore
-        .collection('fare_rules')
-        .doc('${vehicleType}_default')
-        .set(payload, SetOptions(merge: true));
+    DateTime? surgeEndAt, {
+    int? expectedVersion,
+  }) async {
+    final fareRef =
+        _firestore.collection('fare_rules').doc('${vehicleType}_default');
+    final pricingRef = _firestore.collection('pricing').doc(vehicleType);
 
-    // Dual-write to pricing collection for backward compatibility
-    await _firestore
-        .collection('pricing')
-        .doc(vehicleType)
-        .set(payload, SetOptions(merge: true));
+    await _firestore.runTransaction((transaction) async {
+      final fareSnap = await transaction.get(fareRef);
+      final currentVersion = fareSnap.exists
+          ? ((fareSnap.data()?['pricingVersion'] as num?)?.toInt() ?? 0)
+          : 0;
+      final nextVersion = resolveNextPricingVersion(
+        currentVersion: currentVersion,
+        expectedVersion: expectedVersion,
+      );
 
-    // Write audit logic
-    final auditPayload = Map<String, dynamic>.from(payload);
-    auditPayload.remove('updatedAt');
-    auditPayload.remove('pricingVersion');
-    await _writeAudit(
-      'fare_rules_changed',
-      '${vehicleType}_default',
-      auditPayload,
-    );
+      final payload = {
+        'baseFare': baseFare,
+        'base': baseFare,
+        'includedDistanceKm': includedDistanceKm,
+        'includedDistance': includedDistanceKm,
+        'perKm': perKm,
+        'perKmFare': perKm,
+        'perMin': perMin,
+        'perMinuteFare': perMin,
+        'minimumFare': minimumFare,
+        'freeWaitingMinutes': freeWaitingMinutes,
+        'freeWaitingTime': freeWaitingMinutes,
+        'waitingPerMin': waitingPerMin,
+        'waitingChargePerMin': waitingPerMin,
+        'surgeEnabled': surgeEnabled,
+        'dynamicPricingEnabled': surgeEnabled,
+        'surgeMultiplier': surgeMultiplier,
+        'surgeReason': surgeReason,
+        'surgeStartAt': surgeStartAt != null
+            ? Timestamp.fromDate(surgeStartAt)
+            : null,
+        'surgeEndAt': surgeEndAt != null ? Timestamp.fromDate(surgeEndAt) : null,
+        'pricingVersion': nextVersion,
+        'updatedAt': FieldValue.serverTimestamp(),
+        'updatedBy': _auth.currentUser?.uid ?? 'unknown',
+      };
+
+      transaction.set(fareRef, payload, SetOptions(merge: true));
+      // Dual-write to pricing collection for backward compatibility
+      transaction.set(pricingRef, payload, SetOptions(merge: true));
+
+      final auditPayload = Map<String, dynamic>.from(payload)
+        ..remove('updatedAt');
+      _setAuditInTransaction(
+        transaction,
+        'fare_rules_changed',
+        '${vehicleType}_default',
+        auditPayload,
+      );
+    });
   }
 
   Future<void> settleCaptainPayout(
@@ -182,45 +237,83 @@ class AdminRepository {
     double amount, {
     String? captainName,
   }) async {
-    const chunkSize = 400;
-    for (var i = 0; i < rideIds.length; i += chunkSize) {
-      final chunk = rideIds.sublist(
-        i,
-        i + chunkSize > rideIds.length ? rideIds.length : i + chunkSize,
+    final uniqueRideIds = rideIds.toSet().toList();
+    if (uniqueRideIds.isEmpty) {
+      throw ArgumentError.value(
+        rideIds,
+        'rideIds',
+        'At least one ride is required for payout settlement.',
       );
-      final batch = _firestore.batch();
-      for (final rideId in chunk) {
-        batch.update(_firestore.collection('ride_requests').doc(rideId), {
-          'isSettled': true,
-        });
-      }
-      await batch.commit();
     }
 
-    final payoutPayload = {
-      'captainId': captainId,
-      if (captainName != null && captainName.isNotEmpty) 'captainName': captainName,
-      'amount': amount,
-      'rideIds': rideIds,
-      'rideCount': rideIds.length,
-      'status': 'completed',
-      'settledAt': FieldValue.serverTimestamp(),
-      'createdAt': FieldValue.serverTimestamp(),
-      'settledBy': _auth.currentUser?.uid,
-    };
+    for (var i = 0; i < uniqueRideIds.length; i += maxRidesPerSettlementTx) {
+      final chunk = uniqueRideIds.sublist(
+        i,
+        i + maxRidesPerSettlementTx > uniqueRideIds.length
+            ? uniqueRideIds.length
+            : i + maxRidesPerSettlementTx,
+      );
+      final chunkAmount = uniqueRideIds.length == chunk.length
+          ? amount
+          : amount * (chunk.length / uniqueRideIds.length);
 
-    final payoutRef = _firestore.collection('payout_history').doc();
-    await payoutRef.set(payoutPayload);
+      await _firestore.runTransaction((transaction) async {
+        final rideRefs = chunk
+            .map((id) => _firestore.collection('ride_requests').doc(id))
+            .toList();
 
-    // Dual-write to legacy payouts collection for backward compatibility
-    final legacyPayoutRef = _firestore.collection('payouts').doc();
-    await legacyPayoutRef.set(payoutPayload);
+        // Firestore transactions require all reads before any writes.
+        final rideSnaps = <DocumentSnapshot<Map<String, dynamic>>>[];
+        for (final ref in rideRefs) {
+          rideSnaps.add(await transaction.get(ref));
+        }
 
-    await _writeAudit('payout_settled', captainId, {
-      if (captainName != null && captainName.isNotEmpty) 'captainName': captainName,
-      'amount': amount,
-      'ridesCount': rideIds.length,
-    });
+        for (final snap in rideSnaps) {
+          validateSettlementRide(
+            snap.data(),
+            rideId: snap.id,
+            expectedCaptainId: captainId,
+          );
+        }
+
+        final payoutRef = _firestore.collection('payout_history').doc();
+        final legacyPayoutRef =
+            _firestore.collection('payouts').doc(payoutRef.id);
+
+        for (final ref in rideRefs) {
+          transaction.update(ref, {
+            'isSettled': true,
+            'payoutId': payoutRef.id,
+            'settledAt': FieldValue.serverTimestamp(),
+          });
+        }
+
+        final payoutPayload = {
+          'captainId': captainId,
+          if (captainName != null && captainName.isNotEmpty)
+            'captainName': captainName,
+          'amount': chunkAmount,
+          'rideIds': chunk,
+          'rideCount': chunk.length,
+          'status': 'completed',
+          'settledAt': FieldValue.serverTimestamp(),
+          'createdAt': FieldValue.serverTimestamp(),
+          'settledBy': _auth.currentUser?.uid,
+        };
+
+        transaction.set(payoutRef, payoutPayload);
+        // Dual-write to legacy payouts collection for backward compatibility
+        transaction.set(legacyPayoutRef, payoutPayload);
+
+        _setAuditInTransaction(transaction, 'payout_settled', captainId, {
+          if (captainName != null && captainName.isNotEmpty)
+            'captainName': captainName,
+          'payoutId': payoutRef.id,
+          'amount': chunkAmount,
+          'ridesCount': chunk.length,
+        });
+      });
+    }
   }
 
   Future<void> forceCancelRide(
@@ -231,32 +324,91 @@ class AdminRepository {
     String? captainId,
   }) async {
     final rideRef = _firestore.collection('ride_requests').doc(rideId);
-    await rideRef.update({
-      'status': 'cancelled',
-      'cancelReason': reason,
-      'cancelledBy': 'admin',
-      'updatedAt': FieldValue.serverTimestamp(),
-    });
 
-    if (captainId != null && captainId.isNotEmpty) {
-      try {
-        await _firestore.collection('users').doc(captainId).update({
+    final releasedCaptainId = await _firestore.runTransaction<String?>((
+      transaction,
+    ) async {
+      final rideSnap = await transaction.get(rideRef);
+      if (!rideSnap.exists || rideSnap.data() == null) {
+        throw StateError('Ride $rideId not found.');
+      }
+
+      final rideData = rideSnap.data()!;
+      final currentStatus = rideData['status'] as String? ?? '';
+      if (currentStatus == 'completed' || currentStatus == 'cancelled') {
+        throw StateError(
+          'Ride cannot be force-cancelled because it is already $currentStatus.',
+        );
+      }
+
+      final resolvedCaptainId = (captainId != null && captainId.isNotEmpty)
+          ? captainId
+          : (rideData['assignedCaptainId'] ?? rideData['captainId'])
+              ?.toString();
+      final resolvedUserId = (userId != null && userId.isNotEmpty)
+          ? userId
+          : rideData['userId']?.toString();
+
+      DocumentReference<Map<String, dynamic>>? captainRef;
+      DocumentSnapshot<Map<String, dynamic>>? captainSnap;
+      if (resolvedCaptainId != null && resolvedCaptainId.isNotEmpty) {
+        captainRef = _firestore.collection('users').doc(resolvedCaptainId);
+        captainSnap = await transaction.get(captainRef);
+      }
+
+      DocumentReference<Map<String, dynamic>>? userRef;
+      DocumentSnapshot<Map<String, dynamic>>? userSnap;
+      if (resolvedUserId != null && resolvedUserId.isNotEmpty) {
+        userRef = _firestore.collection('users').doc(resolvedUserId);
+        userSnap = await transaction.get(userRef);
+      }
+
+      transaction.update(rideRef, {
+        'status': 'cancelled',
+        'cancelReason': reason,
+        'cancelledBy': 'admin',
+        'cancelledAt': FieldValue.serverTimestamp(),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+
+      if (captainRef != null &&
+          captainSnap != null &&
+          captainSnap.exists &&
+          (captainSnap.data()?['currentRideId'] == null ||
+              captainSnap.data()?['currentRideId'] == rideId)) {
+        transaction.update(captainRef, {
           'onTrip': false,
           'isAvailable': true,
           'currentRideId': FieldValue.delete(),
           'updatedAt': FieldValue.serverTimestamp(),
         });
-      } catch (e) {
-        // Continue if captain document does not have onTrip field
       }
-    }
 
-    await _writeAudit('ride_force_cancelled', rideId, {
-      'reason': reason,
-      'previousStatus': previousStatus,
-      'userId': userId,
-      'captainId': captainId,
+      if (userRef != null &&
+          userSnap != null &&
+          userSnap.exists &&
+          userSnap.data()?['activeRideId'] == rideId) {
+        transaction.update(userRef, {'activeRideId': FieldValue.delete()});
+      }
+
+      _setAuditInTransaction(transaction, 'ride_force_cancelled', rideId, {
+        'reason': reason,
+        'previousStatus': currentStatus,
+        'userId': resolvedUserId,
+        'captainId': resolvedCaptainId,
+      });
+
+      return resolvedCaptainId;
     });
+
+    if (releasedCaptainId != null && releasedCaptainId.isNotEmpty) {
+      try {
+        await _rtdb
+            .ref()
+            .child('live/captains/$releasedCaptainId/isBusy')
+            .set(false);
+      } catch (_) {}
+    }
   }
 
   Stream<List<Map<String, dynamic>>> streamPayoutHistory() {
@@ -690,19 +842,39 @@ class AdminRepository {
     await _writeAudit('emergency_resolved', eventId, {'notes': resolutionNotes});
   }
 
-  Future<void> _writeAudit(
+  Map<String, dynamic> _buildAuditPayload(
     String action,
     String targetId,
     Map<String, dynamic> changes,
-  ) async {
+  ) {
     final actor = _auth.currentUser;
-    await _firestore.collection('admin_audit_logs').add({
+    return {
       'action': action,
       'targetId': targetId,
       'changes': changes,
       'adminUid': actor?.uid,
       'adminEmail': actor?.email,
       'createdAt': FieldValue.serverTimestamp(),
-    });
+    };
+  }
+
+  void _setAuditInTransaction(
+    Transaction transaction,
+    String action,
+    String targetId,
+    Map<String, dynamic> changes,
+  ) {
+    final auditRef = _firestore.collection('admin_audit_logs').doc();
+    transaction.set(auditRef, _buildAuditPayload(action, targetId, changes));
+  }
+
+  Future<void> _writeAudit(
+    String action,
+    String targetId,
+    Map<String, dynamic> changes,
+  ) async {
+    await _firestore
+        .collection('admin_audit_logs')
+        .add(_buildAuditPayload(action, targetId, changes));
   }
 }

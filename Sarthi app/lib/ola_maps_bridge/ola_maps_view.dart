@@ -127,6 +127,8 @@ class OlaMapsController {
     String? title,
     bool isPickup = false,
     bool isCaptain = false,
+    double heading = 0.0,
+    String vehicleType = 'bike',
   }) async {
     final success = await _channel.invokeMethod<bool>('addMarker', {
       'lat': lat,
@@ -134,8 +136,35 @@ class OlaMapsController {
       'title': title,
       'isPickup': isPickup,
       'isCaptain': isCaptain,
+      'heading': heading,
+      'vehicleType': vehicleType,
     });
     return success ?? false;
+  }
+
+  /// Updates the assigned captain's live location marker on the map with smooth
+  /// animated interpolation and dynamic vehicle icon matching [vehicleType].
+  Future<void> updateCaptainLocation({
+    required double lat,
+    required double lng,
+    double heading = 0.0,
+    required String vehicleType,
+  }) async {
+    try {
+      await _channel.invokeMethod('updateCaptainLocation', {
+        'lat': lat,
+        'lng': lng,
+        'heading': heading,
+        'vehicleType': vehicleType,
+      });
+    } catch (_) {}
+  }
+
+  /// Removes the assigned captain's live marker and cancels ongoing animations.
+  Future<void> clearCaptainMarker() async {
+    try {
+      await _channel.invokeMethod('clearCaptainMarker');
+    } catch (_) {}
   }
 
   Future<void> updateUserLocation(

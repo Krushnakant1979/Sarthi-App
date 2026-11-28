@@ -1,22 +1,32 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
+    function isAdminUser() {
+      return request.auth != null && (
+        request.auth.token.role == 'admin' ||
+        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
     // KYC documents: restricted to authenticated owner and admin
     match /kyc_documents/{userId}/{allPaths=**} {
-      allow read: if request.auth != null && (request.auth.uid == userId || request.auth.token.role == 'admin');
+      allow read: if request.auth != null && (request.auth.uid == userId || isAdminUser());
       allow write: if request.auth != null && request.auth.uid == userId
                    && request.resource.size < 10 * 1024 * 1024
                    && request.resource.contentType.matches('image/.*');
     }
-    // Profile pictures & general media
+
+    // Profile pictures: require authentication to read; owner-only image writes
     match /profile_pictures/{userId}/{allPaths=**} {
-      allow read: if true;
+      allow read: if request.auth != null;
       allow write: if request.auth != null && request.auth.uid == userId
                    && request.resource.size < 5 * 1024 * 1024
                    && request.resource.contentType.matches('image/.*');
     }
+
+    // Deny access to any other Storage path
     match /{allPaths=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
     }
   }
 }

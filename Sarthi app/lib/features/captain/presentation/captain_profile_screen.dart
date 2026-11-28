@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import '../../../core/design/tokens.dart';
+import '../../shared/auth/domain/auth_validators.dart';
 import '../../shared/auth/presentation/auth_providers.dart';
 
 class CaptainProfileScreen extends ConsumerStatefulWidget {
@@ -207,6 +208,40 @@ class _CaptainProfileScreenState extends ConsumerState<CaptainProfileScreen> {
     );
   }
 
+  Future<void> _updatePhoneNumber(String uid, String rawPhone) async {
+    final phoneError = AuthValidators.validateOptionalPhone(rawPhone);
+    if (phoneError != null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(phoneError),
+            backgroundColor: context.colors.error,
+          ),
+        );
+      }
+      return;
+    }
+
+    setState(() => _isLoading = true);
+    try {
+      await ref.read(userRepositoryProvider).updateUser(uid, {
+        'phone': rawPhone.trim(),
+      });
+      ref.invalidate(currentUserProvider);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to update Phone Number: $e'),
+            backgroundColor: context.colors.error,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
   Future<void> _handleSensitiveUpdate(
     String title,
     String currentEmail,
@@ -216,18 +251,34 @@ class _CaptainProfileScreenState extends ConsumerState<CaptainProfileScreen> {
     _showReauthDialog(title, currentEmail, (password, newValue) async {
       if (newValue.isEmpty || password.isEmpty) return;
 
+      final sanitizedValue = isEmail ? newValue.trim() : newValue;
+      final validationError = isEmail
+          ? AuthValidators.validateEmail(sanitizedValue)
+          : AuthValidators.validateStrongPassword(sanitizedValue);
+      if (validationError != null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(validationError),
+              backgroundColor: context.colors.error,
+            ),
+          );
+        }
+        return;
+      }
+
       setState(() => _isLoading = true);
       try {
         final authRepo = ref.read(authRepositoryProvider);
         await authRepo.reauthenticate(password);
 
         if (isEmail) {
-          await authRepo.updateEmail(newValue);
+          await authRepo.updateEmail(sanitizedValue);
           await ref.read(userRepositoryProvider).updateUser(uid, {
-            'email': newValue,
+            'email': sanitizedValue,
           });
         } else {
-          await authRepo.updatePassword(newValue);
+          await authRepo.updatePassword(sanitizedValue);
         }
 
         ref.invalidate(currentUserProvider);
@@ -555,14 +606,7 @@ class _CaptainProfileScreenState extends ConsumerState<CaptainProfileScreen> {
                                   _showEditDialog(
                                     'Phone Number',
                                     user.phone ?? '',
-                                    (val) async {
-                                      setState(() => _isLoading = true);
-                                      await ref
-                                          .read(userRepositoryProvider)
-                                          .updateUser(user.uid, {'phone': val});
-                                      ref.invalidate(currentUserProvider);
-                                      setState(() => _isLoading = false);
-                                    },
+                                    (val) => _updatePhoneNumber(user.uid, val),
                                   );
                                 },
                               ),
@@ -619,36 +663,55 @@ class _CaptainProfileScreenState extends ConsumerState<CaptainProfileScreen> {
                             borderRadius: BorderRadius.circular(16),
                             border: Border.all(color: const Color(0xFFE5E7EB)),
                           ),
-                          child: Column(
-                            children: [
-                              _buildProfileItem(
-                                Icons.email_outlined,
-                                'Email Address',
-                                user.email,
-                                () {
-                                  _handleSensitiveUpdate(
+                          child: Builder(
+                            builder: (context) {
+                              final hasPassword = ref
+                                  .read(authRepositoryProvider)
+                                  .hasPasswordProvider;
+                              return Column(
+                                children: [
+                                  _buildProfileItem(
+                                    Icons.email_outlined,
                                     'Email Address',
                                     user.email,
-                                    user.uid,
-                                    true,
-                                  );
-                                },
-                              ),
-                              const Divider(height: 1, indent: 56),
-                              _buildProfileItem(
-                                Icons.lock_outline_rounded,
-                                'Password',
-                                '••••••••',
-                                () {
-                                  _handleSensitiveUpdate(
-                                    'Password',
-                                    user.email,
-                                    user.uid,
-                                    false,
-                                  );
-                                },
-                              ),
-                            ],
+                                    hasPassword
+                                        ? () {
+                                            _handleSensitiveUpdate(
+                                              'Email Address',
+                                              user.email,
+                                              user.uid,
+                                              true,
+                                            );
+                                          }
+                                        : null,
+                                    isReadOnly: !hasPassword,
+                                  ),
+                                  const Divider(height: 1, indent: 56),
+                                  if (hasPassword)
+                                    _buildProfileItem(
+                                      Icons.lock_outline_rounded,
+                                      'Password',
+                                      '••••••••',
+                                      () {
+                                        _handleSensitiveUpdate(
+                                          'Password',
+                                          user.email,
+                                          user.uid,
+                                          false,
+                                        );
+                                      },
+                                    )
+                                  else
+                                    _buildProfileItem(
+                                      Icons.verified_user_outlined,
+                                      'Sign-in Method',
+                                      'Google Account',
+                                      null,
+                                      isReadOnly: true,
+                                    ),
+                                ],
+                              );
+                            },
                           ),
                         ),
                         const SizedBox(height: 24),

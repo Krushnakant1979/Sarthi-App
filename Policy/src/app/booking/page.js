@@ -4,7 +4,7 @@ import { useAuth } from "@/context/AuthContext";
 import { useRouter, useSearchParams } from "next/navigation";
 import dynamic from "next/dynamic";
 import { db, rtdb } from "@/config/firebase";
-import { collection, addDoc, doc, updateDoc, serverTimestamp, onSnapshot, getDoc } from "firebase/firestore";
+import { collection, doc, updateDoc, serverTimestamp, onSnapshot, getDoc, runTransaction } from "firebase/firestore";
 import { ref, onValue, get as rtdbGet } from "firebase/database";
 import { geocode, getDirections, decodePolyline, autocomplete } from "@/lib/olamaps";
 import { FARE_RULES, calculateFare } from "@/lib/fare";
@@ -320,45 +320,81 @@ function BookingContent() {
     }
     
     try {
-      const docRef = await addDoc(collection(db, "ride_requests"), {
-        userId: user.uid,
-        riderName: user.displayName || user.email?.split('@')[0] || 'User',
-        riderPhone: user.phoneNumber || '',
-        status: "searching",
-        otp: otp,
-        routingQueue: routingQueue,
-        currentRouteIndex: 0,
-        routeStartedAt: serverTimestamp(),
-        pickup: {
-          lat: routeData.pickup.lat,
-          lng: routeData.pickup.lng,
-          address: routeData.pickup.address || 'User pickup location'
-        },
-        destination: {
-          lat: routeData.drop.lat,
-          lng: routeData.drop.lng,
-          address: routeData.drop.address || 'User destination'
-        },
-        distanceMeters: Math.round(routeData.distance),
-        fareEstimate: Math.round(selectedRide.fare),
-        fareBreakdown: {
-          baseFare: Math.round(selectedRide.fare),
-          distanceFare: 0,
-          timeFare: 0,
-          total: Math.round(selectedRide.fare)
-        },
-        vehicleType: selectedRide.id,
-        paymentMethod: 'cash',
-        paymentStatus: 'pending',
-        appliedOfferCode: null,
-        discountAmount: 0,
-        createdAt: serverTimestamp()
+      const rateLimitRef = doc(db, "rate_limits", user.uid);
+      const rideRef = doc(collection(db, "ride_requests"));
+      await runTransaction(db, async (transaction) => {
+        const rateSnap = await transaction.get(rateLimitRef);
+        const existing = rateSnap.exists() ? rateSnap.data() : {};
+        const nowMs = Date.now();
+        const lastRideMs = existing.lastRideAt?.toMillis?.();
+        if (lastRideMs && nowMs >= lastRideMs && nowMs - lastRideMs < 15000) {
+          const waitSec = Math.ceil((15000 - (nowMs - lastRideMs)) / 1000);
+          throw new Error(`Please wait ${waitSec}s before requesting another ride.`);
+        }
+
+        const winStartMs = existing.rideWindowStart?.toMillis?.();
+        const prevCount = typeof existing.rideWindowCount === "number" ? existing.rideWindowCount : 0;
+        const windowElapsed = !winStartMs || prevCount <= 0 || nowMs - winStartMs >= 3605000;
+
+        let rateUpdate;
+        if (windowElapsed) {
+          rateUpdate = {
+            lastRideAt: serverTimestamp(),
+            rideWindowStart: serverTimestamp(),
+            rideWindowCount: 1,
+          };
+        } else {
+          if (prevCount + 1 > 15) {
+            throw new Error("Hourly limit reached (max 15 ride requests per hour). Please try again later.");
+          }
+          rateUpdate = {
+            lastRideAt: serverTimestamp(),
+            rideWindowStart: existing.rideWindowStart,
+            rideWindowCount: prevCount + 1,
+          };
+        }
+
+        transaction.set(rateLimitRef, rateUpdate, { merge: true });
+        transaction.set(rideRef, {
+          userId: user.uid,
+          riderName: user.displayName || user.email?.split('@')[0] || 'User',
+          riderPhone: user.phoneNumber || '',
+          status: "searching",
+          otp: otp,
+          routingQueue: routingQueue,
+          currentRouteIndex: 0,
+          routeStartedAt: serverTimestamp(),
+          pickup: {
+            lat: routeData.pickup.lat,
+            lng: routeData.pickup.lng,
+            address: routeData.pickup.address || 'User pickup location'
+          },
+          destination: {
+            lat: routeData.drop.lat,
+            lng: routeData.drop.lng,
+            address: routeData.drop.address || 'User destination'
+          },
+          distanceMeters: Math.round(routeData.distance),
+          fareEstimate: Math.round(selectedRide.fare),
+          fareBreakdown: {
+            baseFare: Math.round(selectedRide.fare),
+            distanceFare: 0,
+            timeFare: 0,
+            total: Math.round(selectedRide.fare)
+          },
+          vehicleType: selectedRide.id,
+          paymentMethod: 'cash',
+          paymentStatus: 'pending',
+          appliedOfferCode: null,
+          discountAmount: 0,
+          createdAt: serverTimestamp()
+        });
       });
-      
-      setCurrentRideId(docRef.id);
+
+      setCurrentRideId(rideRef.id);
     } catch (err) {
       console.error("Failed to book:", err);
-      alert("Booking failed. Please try again.");
+      alert(err?.message || "Booking failed. Please try again.");
       setBookingStatus(null);
     }
   };

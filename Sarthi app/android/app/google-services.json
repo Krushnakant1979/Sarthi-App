@@ -15,6 +15,14 @@
       },
       "oauth_client": [
         {
+          "client_id": "38677009511-e8kqmlrucep8jup691l60r7ms3k0juhs.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.rapido_app",
+            "certificate_hash": "20ffb412a83506d07b11cd283dc78e90a1520d6d"
+          }
+        },
+        {
           "client_id": "38677009511-hq6s3f5jv55a91q5ajo1rhu8111vcm41.apps.googleusercontent.com",
           "client_type": 3
         }
@@ -43,6 +51,22 @@
         }
       },
       "oauth_client": [
+        {
+          "client_id": "38677009511-8veo40gn3g9prsslsrob3kvr5k255ie1.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.rapido_app.admin",
+            "certificate_hash": "20ffb412a83506d07b11cd283dc78e90a1520d6d"
+          }
+        },
+        {
+          "client_id": "38677009511-epee05r6jbdfaurgsbp7sa91jn4mb0k2.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.rapido_app.admin",
+            "certificate_hash": "985714c0c1fd51300741889f1fd4c3658e86ce87"
+          }
+        },
         {
           "client_id": "38677009511-hq6s3f5jv55a91q5ajo1rhu8111vcm41.apps.googleusercontent.com",
           "client_type": 3
@@ -73,6 +97,22 @@
       },
       "oauth_client": [
         {
+          "client_id": "38677009511-n9l5s73evgs6elek0p4n6ei88nj4lfc5.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.rapido_app.captain",
+            "certificate_hash": "985714c0c1fd51300741889f1fd4c3658e86ce87"
+          }
+        },
+        {
+          "client_id": "38677009511-pee7b0utjk16mlrn5qp6bdel16c8pc27.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.rapido_app.captain",
+            "certificate_hash": "20ffb412a83506d07b11cd283dc78e90a1520d6d"
+          }
+        },
+        {
           "client_id": "38677009511-hq6s3f5jv55a91q5ajo1rhu8111vcm41.apps.googleusercontent.com",
           "client_type": 3
         }
@@ -101,6 +141,22 @@
         }
       },
       "oauth_client": [
+        {
+          "client_id": "38677009511-c28e68di6kbk4bpvjtl2acaikuldvhdu.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.rapido_app.user",
+            "certificate_hash": "20ffb412a83506d07b11cd283dc78e90a1520d6d"
+          }
+        },
+        {
+          "client_id": "38677009511-qgroekevf9hb0qeb7pbckb7ej5vpkl1s.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.rapido_app.user",
+            "certificate_hash": "985714c0c1fd51300741889f1fd4c3658e86ce87"
+          }
+        },
         {
           "client_id": "38677009511-hq6s3f5jv55a91q5ajo1rhu8111vcm41.apps.googleusercontent.com",
           "client_type": 3

@@ -111,16 +111,20 @@ class SelectedBottomSheet extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(width: 5),
-                          Text(
-                            nearbyVehicleCount! > 0
-                                ? '$nearbyVehicleCount $selectedServiceLabel${nearbyVehicleCount! > 1 ? 's' : ''} available nearby'
-                                : 'Looking for available $selectedServiceLabel...',
-                            style: TextStyle(
-                              color: nearbyVehicleCount! > 0
-                                  ? const Color(0xFF059669)
-                                  : const Color(0xFF64748B),
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
+                          Expanded(
+                            child: Text(
+                              nearbyVehicleCount! > 0
+                                  ? '$nearbyVehicleCount $selectedServiceLabel${nearbyVehicleCount! > 1 ? 's' : ''} available nearby'
+                                  : 'Looking for available $selectedServiceLabel...',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: nearbyVehicleCount! > 0
+                                    ? const Color(0xFF059669)
+                                    : const Color(0xFF64748B),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
                         ],
@@ -131,7 +135,8 @@ class SelectedBottomSheet extends StatelessWidget {
               ),
               if (!isFetchingRoute &&
                   durationSeconds != null &&
-                  distanceMeters != null)
+                  distanceMeters != null) ...[
+                const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -161,6 +166,7 @@ class SelectedBottomSheet extends StatelessWidget {
                     ],
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 13),

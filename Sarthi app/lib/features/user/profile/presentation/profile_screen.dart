@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../../shared/auth/domain/auth_validators.dart';
 import '../../../shared/auth/presentation/auth_providers.dart';
 import '../../../../core/design/tokens.dart';
 
@@ -26,6 +27,15 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
   Future<void> _saveProfile() async {
     if (_nameController.text.trim().isEmpty) return;
+    final phoneError = AuthValidators.validateOptionalPhone(
+      _phoneController.text,
+    );
+    if (phoneError != null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(phoneError)));
+      return;
+    }
     setState(() => _isSaving = true);
     try {
       final user = ref.read(authStateProvider).value;

@@ -24,19 +24,29 @@ final currentUserProvider = FutureProvider<AppUser?>((ref) async {
     final userRepo = ref.read(userRepositoryProvider);
     var appUser = await userRepo.getUser(user.uid);
 
-    // Auto-repair missing Firestore document if Auth exists
+    // Auto-repair missing Firestore document if Auth exists (never auto-create Admin)
     if (appUser == null) {
       final appType = ref.read(appConfigProvider).appType;
+      if (appType == AppType.admin) {
+        return null;
+      }
       final role = appType == AppType.captain ? 'captain' : 'user';
+      final displayName = user.displayName?.trim();
+      final fallbackName = role == 'captain' ? 'New Captain' : 'New User';
 
-      appUser = AppUser(
-        uid: user.uid,
-        email: user.email ?? 'No Email',
-        name: user.displayName ?? 'New $role',
-        role: role,
-        createdAt: DateTime.now(),
+      appUser = await userRepo.createUserIfAbsent(
+        AppUser(
+          uid: user.uid,
+          email: user.email ?? 'No Email',
+          name: (displayName != null && displayName.isNotEmpty)
+              ? displayName
+              : fallbackName,
+          phone: user.phoneNumber,
+          role: role,
+          profilePictureUrl: user.photoURL,
+          createdAt: DateTime.now(),
+        ),
       );
-      await userRepo.createUser(appUser);
     }
 
     return appUser;

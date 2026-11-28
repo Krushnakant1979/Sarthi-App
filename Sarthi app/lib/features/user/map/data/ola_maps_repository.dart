@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -189,45 +190,67 @@ class OlaMapsRepository {
       );
 
       if (response.statusCode == 200) {
-        final data = response.data;
+        dynamic data = response.data;
+        if (data is String) {
+          try {
+            data = jsonDecode(data);
+          } catch (_) {}
+        }
+
         List? routes;
-        if (data != null) {
+        if (data is Map) {
           if (data['routes'] is List && (data['routes'] as List).isNotEmpty) {
             routes = data['routes'];
-          } else if (data['result'] != null &&
+          } else if (data['result'] is Map &&
               data['result']['routes'] is List &&
               (data['result']['routes'] as List).isNotEmpty) {
             routes = data['result']['routes'];
           }
         }
 
-        if (routes != null && routes.isNotEmpty) {
-          final route = routes[0];
-          final legs = (route['legs'] as List)[0];
+        if (routes != null && routes.isNotEmpty && routes[0] is Map) {
+          final route = routes[0] as Map;
+          final legsList = route['legs'];
+          final legs = (legsList is List && legsList.isNotEmpty && legsList[0] is Map)
+              ? legsList[0] as Map
+              : null;
 
           int distanceMeters = 0;
-          if (legs['distance'] is num) {
-            distanceMeters = (legs['distance'] as num).toInt();
-          } else if (legs['distance'] is Map &&
-              legs['distance']['value'] is num) {
-            distanceMeters = (legs['distance']['value'] as num).toInt();
+          if (legs != null) {
+            if (legs['distance'] is num) {
+              distanceMeters = (legs['distance'] as num).toInt();
+            } else if (legs['distance'] is Map &&
+                legs['distance']['value'] is num) {
+              distanceMeters = (legs['distance']['value'] as num).toInt();
+            }
+          } else if (route['distance'] is num) {
+            distanceMeters = (route['distance'] as num).toInt();
           }
 
           int durationSeconds = 0;
-          if (legs['duration'] is num) {
-            durationSeconds = (legs['duration'] as num).toInt();
-          } else if (legs['duration'] is Map &&
-              legs['duration']['value'] is num) {
-            durationSeconds = (legs['duration']['value'] as num).toInt();
+          if (legs != null) {
+            if (legs['duration'] is num) {
+              durationSeconds = (legs['duration'] as num).toInt();
+            } else if (legs['duration'] is Map &&
+                legs['duration']['value'] is num) {
+              durationSeconds = (legs['duration']['value'] as num).toInt();
+            }
+          } else if (route['duration'] is num) {
+            durationSeconds = (route['duration'] as num).toInt();
           }
 
-          final polylineStr = route['overview_polyline'] as String? ?? '';
+          String polylineStr = '';
+          if (route['overview_polyline'] is String) {
+            polylineStr = route['overview_polyline'] as String;
+          } else if (route['overview_polyline'] is Map &&
+              route['overview_polyline']['points'] is String) {
+            polylineStr = route['overview_polyline']['points'] as String;
+          } else if (route['geometry'] is String) {
+            polylineStr = route['geometry'] as String;
+          }
+
           final decodedPoints = decodePolyline(polylineStr);
-
-          List steps = [];
-          if (legs['steps'] is List) {
-            steps = legs['steps'];
-          }
+          final steps = _normalizeSteps(legs?['steps'] ?? route['steps']);
 
           if (decodedPoints.isNotEmpty) {
             final result = {
@@ -266,36 +289,46 @@ class OlaMapsRepository {
       );
 
       if (osrmResponse.statusCode == 200 && osrmResponse.data != null) {
-        final data = osrmResponse.data;
-        if (data['routes'] != null && (data['routes'] as List).isNotEmpty) {
-          final route = data['routes'][0];
-          final distanceMeters = (route['distance'] is num)
-              ? (route['distance'] as num).toInt()
-              : 0;
-          final durationSeconds = (route['duration'] is num)
-              ? (route['duration'] as num).toInt()
-              : 0;
-          final polylineStr = route['geometry'] as String? ?? '';
-          final points = decodePolyline(polylineStr);
-          
-          List steps = [];
-          if (route['legs'] is List && (route['legs'] as List).isNotEmpty) {
-             final osrmLegs = route['legs'][0];
-             if (osrmLegs['steps'] is List) {
-               steps = osrmLegs['steps'];
-             }
-          }
+        dynamic data = osrmResponse.data;
+        if (data is String) {
+          try {
+            data = jsonDecode(data);
+          } catch (_) {}
+        }
 
-          if (points.isNotEmpty) {
-            final result = {
-              'distance_meters': distanceMeters,
-              'duration_seconds': durationSeconds,
-              'polyline': polylineStr,
-              'points': points,
-              'steps': steps,
-            };
-            _directionsCache[cacheKey] = _CacheEntry(result);
-            return result;
+        if (data is Map && data['routes'] is List && (data['routes'] as List).isNotEmpty) {
+          final route = data['routes'][0];
+          if (route is Map) {
+            final distanceMeters = (route['distance'] is num)
+                ? (route['distance'] as num).toInt()
+                : 0;
+            final durationSeconds = (route['duration'] is num)
+                ? (route['duration'] as num).toInt()
+                : 0;
+            final polylineStr = route['geometry'] as String? ?? '';
+            final points = decodePolyline(polylineStr);
+            
+            dynamic rawSteps;
+            if (route['legs'] is List && (route['legs'] as List).isNotEmpty) {
+               final osrmLegs = route['legs'][0];
+               if (osrmLegs is Map && osrmLegs['steps'] is List) {
+                 rawSteps = osrmLegs['steps'];
+               }
+            }
+
+            final steps = _normalizeSteps(rawSteps);
+
+            if (points.isNotEmpty) {
+              final result = {
+                'distance_meters': distanceMeters,
+                'duration_seconds': durationSeconds,
+                'polyline': polylineStr,
+                'points': points,
+                'steps': steps,
+              };
+              _directionsCache[cacheKey] = _CacheEntry(result);
+              return result;
+            }
           }
         }
       }
@@ -307,6 +340,57 @@ class OlaMapsRepository {
     throw Exception(
       'Failed to retrieve road route from both Ola and OSRM APIs.',
     );
+  }
+
+  /// Normalizes steps from either Ola Maps (where `maneuver` is a String and
+  /// instructions are under `instructions`) or OSRM (where `maneuver` is a Map
+  /// and instructions are under `instruction` or derived from `maneuver['modifier']`).
+  List<Map<String, dynamic>> _normalizeSteps(dynamic rawStepsList) {
+    if (rawStepsList is! List) return [];
+    final List<Map<String, dynamic>> normalized = [];
+    for (var s in rawStepsList) {
+      if (s is! Map) continue;
+      String instruction = s['instruction']?.toString() ??
+          s['instructions']?.toString() ??
+          '';
+      String mType = '';
+      String mModifier = '';
+      final rawManeuver = s['maneuver'];
+      if (rawManeuver is Map) {
+        mType = rawManeuver['type']?.toString() ?? '';
+        mModifier = rawManeuver['modifier']?.toString() ?? '';
+      } else if (rawManeuver is String) {
+        final parts = rawManeuver.split('-');
+        mType = parts[0];
+        if (parts.length > 1) {
+          mModifier = parts.sublist(1).join(' ');
+        }
+      }
+
+      if (instruction.isEmpty) {
+        if (mModifier.isNotEmpty) {
+          instruction = 'Turn $mModifier';
+          final name = s['name']?.toString() ?? '';
+          if (name.isNotEmpty && name != 'null') instruction += ' onto $name';
+        } else if (mType.isNotEmpty) {
+          instruction = mType[0].toUpperCase() + mType.substring(1);
+        }
+      }
+
+      normalized.add({
+        'instruction': instruction,
+        'instructions': instruction,
+        'maneuver': {
+          'type': mType,
+          'modifier': mModifier,
+        },
+        'maneuver_raw': rawManeuver,
+        'distance': (s['distance'] is num) ? (s['distance'] as num).toInt() : 0,
+        'duration': (s['duration'] is num) ? (s['duration'] as num).toInt() : 0,
+        'name': s['name']?.toString() ?? '',
+      });
+    }
+    return normalized;
   }
 
   // ── Polyline decoder ───────────────────────────────────────────────────

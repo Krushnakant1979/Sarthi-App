@@ -1133,6 +1133,8 @@ class PricingTabState extends ConsumerState<PricingTab> {
                                 surgeReason.text.trim(),
                                 surgeStartTime,
                                 surgeEndTime,
+                                expectedVersion:
+                                    _loadedVersion >= 0 ? _loadedVersion : null,
                               );
                           if (mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
@@ -1146,6 +1148,9 @@ class PricingTabState extends ConsumerState<PricingTab> {
                           }
                         } catch (e) {
                           if (mounted) {
+                            if (e is StateError) {
+                              setState(() => _conflictDetected = true);
+                            }
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(content: Text(friendlyError(e))),
                             );

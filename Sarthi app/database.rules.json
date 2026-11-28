@@ -5,7 +5,7 @@
         "$captainId": {
           ".read": "auth != null",
           ".write": "auth != null && auth.uid === $captainId",
-          ".validate": "!newData.exists() || (newData.hasChildren(['lat', 'lng', 'updatedAt']) && newData.child('lat').isNumber() && newData.child('lng').isNumber())"
+          ".validate": "!newData.exists() || (newData.hasChildren(['lat', 'lng', 'updatedAt']) && newData.child('lat').isNumber() && newData.child('lat').val() >= -90 && newData.child('lat').val() <= 90 && newData.child('lng').isNumber() && newData.child('lng').val() >= -180 && newData.child('lng').val() <= 180 && newData.child('updatedAt').isNumber() && ((data.exists() && newData.child('lat').val() === data.child('lat').val() && newData.child('lng').val() === data.child('lng').val() && newData.child('updatedAt').val() === data.child('updatedAt').val()) || (newData.child('updatedAt').val() === now && (!data.exists() || !data.child('updatedAt').isNumber() || newData.child('updatedAt').val() >= data.child('updatedAt').val() + 1000))))"
         }
       }
     }

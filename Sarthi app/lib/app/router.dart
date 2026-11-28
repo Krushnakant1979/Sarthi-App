@@ -68,8 +68,11 @@ final routerProvider = Provider<GoRouter>((ref) {
         return '/loading';
       }
 
-      // 2. Not logged in → go to login
+      // 2. Not logged in → go to login (block self-signup on Admin app)
       if (!isAuth) {
+        if (loc == '/signup' && appConfig.appType == AppType.admin) {
+          return '/login';
+        }
         if (isAuthRoute) return null; // Allow them to be on login/signup
         return '/login';
       }

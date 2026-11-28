@@ -2,8 +2,48 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_database/firebase_database.dart' hide Query;
 import 'package:firebase_core/firebase_core.dart';
+import '../../shared/data/rate_limiter.dart';
 
 class CaptainRepository {
+  static const Duration liveLocationMinInterval = Duration(milliseconds: 1000);
+
+  /// Returns true when a live location update should be dispatched without
+  /// tripping the 1-second server RTDB rate limit.
+  static bool shouldSendLiveLocation(
+    DateTime? lastSentAt,
+    DateTime now, {
+    bool force = false,
+  }) {
+    if (force || lastSentAt == null) return true;
+    return now.difference(lastSentAt) >= liveLocationMinInterval;
+  }
+
+  static const Set<String> activeCaptainStatuses = {
+    'accepted',
+    'arriving',
+    'arrived',
+    'in_progress',
+  };
+
+  /// Validates captain-initiated ride status transitions consistently with
+  /// Firestore security rules.
+  static bool isValidCaptainTransition(String fromStatus, String toStatus) {
+    switch (fromStatus) {
+      case 'accepted':
+        return toStatus == 'arriving' ||
+            toStatus == 'arrived' ||
+            toStatus == 'cancelled';
+      case 'arriving':
+        return toStatus == 'arrived' || toStatus == 'cancelled';
+      case 'arrived':
+        return toStatus == 'in_progress';
+      case 'in_progress':
+        return toStatus == 'completed';
+      default:
+        return false;
+    }
+  }
+
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseDatabase _rtdb = FirebaseDatabase.instanceFor(
     app: Firebase.app(),
@@ -86,7 +126,8 @@ class CaptainRepository {
         });
   }
 
-  // Captain accepts a ride
+  // Captain accepts a ride, locking both the ride document and the captain's
+  // active-ride slot so one captain cannot accept two rides concurrently.
   Future<void> acceptRide(String rideId, String captainId) async {
     final rideRef = _firestore.collection('ride_requests').doc(rideId);
     final captainRef = _firestore.collection('users').doc(captainId);
@@ -99,15 +140,37 @@ class CaptainRepository {
           throw StateError('Only a verified captain can accept rides.');
         }
 
+        final currentRideId = captain.data()?['currentRideId'] as String?;
+        if (currentRideId != null &&
+            currentRideId.isNotEmpty &&
+            currentRideId != rideId) {
+          final activeRideSnap = await transaction.get(
+            _firestore.collection('ride_requests').doc(currentRideId),
+          );
+          if (activeRideSnap.exists) {
+            final activeData = activeRideSnap.data();
+            if (activeData?['assignedCaptainId'] == captainId &&
+                activeCaptainStatuses.contains(activeData?['status'])) {
+              throw StateError('You already have an active ride in progress.');
+            }
+          }
+        }
+
         final ride = await transaction.get(rideRef);
         final data = ride.data();
-        
+
         if (!ride.exists) {
           throw StateError('This ride no longer exists.');
         }
-        
-        if (data?['status'] == 'accepted' && data?['assignedCaptainId'] == captainId) {
+
+        if (data?['status'] == 'accepted' &&
+            data?['assignedCaptainId'] == captainId) {
           // Already accepted by this captain (likely a retry after network drop)
+          transaction.update(captainRef, {
+            'currentRideId': rideId,
+            'onTrip': true,
+            'isAvailable': false,
+          });
           return;
         }
 
@@ -120,6 +183,11 @@ class CaptainRepository {
           'assignedCaptainId': captainId,
           'acceptedAt': FieldValue.serverTimestamp(),
           'updatedAt': FieldValue.serverTimestamp(),
+        });
+        transaction.update(captainRef, {
+          'currentRideId': rideId,
+          'onTrip': true,
+          'isAvailable': false,
         });
       }),
     );
@@ -166,6 +234,7 @@ class CaptainRepository {
 
   // Broadcast live location to Realtime Database
   final Map<String, String> _cachedVehicleType = {};
+  final Map<String, DateTime> _lastLocationSentAt = {};
 
   Future<void> updateLiveLocation(
     String captainId,
@@ -173,7 +242,17 @@ class CaptainRepository {
     double lng,
     double heading, {
     String? vehicleType,
+    bool force = false,
   }) async {
+    final now = DateTime.now();
+    if (!shouldSendLiveLocation(
+      _lastLocationSentAt[captainId],
+      now,
+      force: force,
+    )) {
+      return;
+    }
+
     final liveRef = _rtdb.ref().child('live/captains/$captainId');
     await liveRef.onDisconnect().remove();
 
@@ -188,6 +267,7 @@ class CaptainRepository {
       }
     }
 
+    _lastLocationSentAt[captainId] = now;
     await liveRef.update({
       'lat': lat,
       'lng': lng,
@@ -217,6 +297,7 @@ class CaptainRepository {
     final liveRef = _rtdb.ref().child('live/captains/$captainId');
     Future<void> rtdbUpdate;
     if (!isOnline) {
+      _lastLocationSentAt.remove(captainId);
       rtdbUpdate = liveRef.remove();
     } else if (lat != null && lng != null) {
       rtdbUpdate = updateLiveLocation(
@@ -225,6 +306,7 @@ class CaptainRepository {
         lng,
         heading,
         vehicleType: vehicleType,
+        force: true,
       );
     } else {
       rtdbUpdate = Future.value();
@@ -246,19 +328,79 @@ class CaptainRepository {
     Map<String, dynamic>? extraData,
   }) async {
     final rideRef = _firestore.collection('ride_requests').doc(rideId);
-    await _withFirestoreRetry(() async {
-      final updates = <String, dynamic>{
-        'status': toStatus,
-        '${toStatus}At': FieldValue.serverTimestamp(),
-        'updatedAt': FieldValue.serverTimestamp(),
-      };
-      if (extraData != null) {
-        updates.addAll(extraData);
-      }
-      await rideRef.update(updates);
-    });
+    final captainRef = _firestore.collection('users').doc(captainId);
+    final isTerminal = toStatus == 'completed' || toStatus == 'cancelled';
 
-    if (toStatus == 'completed' || toStatus == 'cancelled') {
+    await _withFirestoreRetry(
+      () => _firestore.runTransaction((transaction) async {
+        final rideSnap = await transaction.get(rideRef);
+        if (!rideSnap.exists || rideSnap.data() == null) {
+          throw StateError('Ride request no longer exists.');
+        }
+
+        DocumentSnapshot<Map<String, dynamic>>? captainSnap;
+        if (isTerminal) {
+          captainSnap = await transaction.get(captainRef);
+        }
+
+        final data = rideSnap.data()!;
+        if (data['assignedCaptainId'] != captainId) {
+          throw StateError('You are not assigned to this ride.');
+        }
+
+        final currentStatus = data['status'] as String? ?? '';
+        if (currentStatus == toStatus) {
+          if (isTerminal &&
+              captainSnap != null &&
+              captainSnap.exists &&
+              (captainSnap.data()?['currentRideId'] == null ||
+                  captainSnap.data()?['currentRideId'] == rideId)) {
+            transaction.update(captainRef, {
+              'onTrip': false,
+              'isAvailable': true,
+              'currentRideId': FieldValue.delete(),
+            });
+          }
+          return;
+        }
+
+        if (currentStatus != fromStatus) {
+          throw StateError(
+            'Ride status changed to "$currentStatus". Please refresh.',
+          );
+        }
+
+        if (!isValidCaptainTransition(currentStatus, toStatus)) {
+          throw StateError(
+            'Cannot transition ride from "$currentStatus" to "$toStatus".',
+          );
+        }
+
+        final updates = <String, dynamic>{
+          'status': toStatus,
+          '${toStatus}At': FieldValue.serverTimestamp(),
+          'updatedAt': FieldValue.serverTimestamp(),
+        };
+        if (extraData != null) {
+          updates.addAll(extraData);
+        }
+        transaction.update(rideRef, updates);
+
+        if (isTerminal &&
+            captainSnap != null &&
+            captainSnap.exists &&
+            (captainSnap.data()?['currentRideId'] == null ||
+                captainSnap.data()?['currentRideId'] == rideId)) {
+          transaction.update(captainRef, {
+            'onTrip': false,
+            'isAvailable': true,
+            'currentRideId': FieldValue.delete(),
+          });
+        }
+      }),
+    );
+
+    if (isTerminal) {
       try {
         await _rtdb.ref().child('live/captains/$captainId/isBusy').set(false);
       } catch (_) {}
@@ -303,17 +445,29 @@ class CaptainRepository {
     required String captainId,
     required String issue,
   }) async {
-    await _firestore
+    final effectiveUid = FirebaseAuth.instance.currentUser?.uid ?? captainId;
+    final issueRef = _firestore
         .collection('ride_requests')
         .doc(rideId)
         .collection('issues')
-        .add({
+        .doc();
+    await _withFirestoreRetry(
+      () => _firestore.runTransaction((transaction) async {
+        await RateLimiter.applyInTransaction(
+          _firestore,
+          transaction,
+          effectiveUid,
+          RateLimitPolicy.issueReport,
+        );
+        transaction.set(issueRef, {
           'reportedBy': captainId,
           'reporterRole': 'captain',
           'issue': issue,
           'createdAt': FieldValue.serverTimestamp(),
           'status': 'open',
         });
+      }),
+    );
   }
 
   // Fetch paginated completed rides
@@ -385,7 +539,8 @@ class CaptainRepository {
     };
   }
 
-  // Submit a rating for a captain
+  // Submit a rating for a captain with atomic duplicate-rating prevention
+  // keyed by rideId when provided.
   Future<void> rateCaptain(
     String captainId,
     int stars, {
@@ -395,13 +550,51 @@ class CaptainRepository {
     String? riderName,
     String? captainName,
   }) async {
+    if (stars < 1 || stars > 5) {
+      throw ArgumentError.value(stars, 'stars', 'Rating must be between 1 and 5.');
+    }
+
     final captainRef = _firestore.collection('users').doc(captainId);
+    final effectiveUid = userId ?? FirebaseAuth.instance.currentUser?.uid;
     String resolvedCaptainName = captainName ?? '';
+    String resolvedRiderName = riderName ?? '';
+
+    if (effectiveUid != null && resolvedRiderName.isEmpty) {
+      try {
+        final userDoc =
+            await _firestore.collection('users').doc(effectiveUid).get();
+        if (userDoc.exists && userDoc.data() != null) {
+          resolvedRiderName = (userDoc.data()!['name'] as String?) ?? 'Rider';
+        }
+      } catch (_) {}
+    }
+
+    final hasRideLock = rideId != null && rideId.isNotEmpty;
+    final reviewRef = hasRideLock
+        ? _firestore.collection('reviews').doc(rideId)
+        : (effectiveUid != null
+            ? _firestore.collection('reviews').doc()
+            : null);
+    final rateLimitRef = effectiveUid != null
+        ? RateLimiter.docRef(_firestore, effectiveUid)
+        : null;
 
     await _firestore.runTransaction((transaction) async {
       final snapshot = await transaction.get(captainRef);
       if (!snapshot.exists) {
         throw StateError('Captain not found.');
+      }
+
+      if (hasRideLock && reviewRef != null) {
+        final existingReview = await transaction.get(reviewRef);
+        if (existingReview.exists) {
+          throw StateError('This ride has already been rated.');
+        }
+      }
+
+      DocumentSnapshot<Map<String, dynamic>>? rateLimitSnap;
+      if (reviewRef != null && rateLimitRef != null) {
+        rateLimitSnap = await transaction.get(rateLimitRef);
       }
 
       final data = snapshot.data()!;
@@ -415,33 +608,31 @@ class CaptainRepository {
         'ratingScore': currentScore + stars,
         'ratingCount': currentCount + 1,
       });
-    });
 
-    try {
-      final effectiveUid = userId ?? FirebaseAuth.instance.currentUser?.uid;
-      String resolvedRiderName = riderName ?? '';
-      if (effectiveUid != null) {
-        if (resolvedRiderName.isEmpty) {
-          final userDoc = await _firestore.collection('users').doc(effectiveUid).get();
-          if (userDoc.exists && userDoc.data() != null) {
-            resolvedRiderName = (userDoc.data()!['name'] as String?) ?? 'Rider';
-          }
-        }
-
-        await _firestore.collection('reviews').add({
+      if (reviewRef != null &&
+          effectiveUid != null &&
+          rateLimitRef != null &&
+          rateLimitSnap != null) {
+        RateLimiter.stageInTransaction(
+          transaction,
+          rateLimitRef,
+          rateLimitSnap,
+          RateLimitPolicy.reviewSubmit,
+        );
+        transaction.set(reviewRef, {
           'captainId': captainId,
           'userId': effectiveUid,
           'rideId': rideId,
           'rating': stars,
           'comment': comment ?? '',
-          'riderName': resolvedRiderName.isNotEmpty ? resolvedRiderName : 'Rider',
-          'captainName': resolvedCaptainName.isNotEmpty ? resolvedCaptainName : 'Captain',
+          'riderName':
+              resolvedRiderName.isNotEmpty ? resolvedRiderName : 'Rider',
+          'captainName':
+              resolvedCaptainName.isNotEmpty ? resolvedCaptainName : 'Captain',
           'status': 'active',
           'createdAt': FieldValue.serverTimestamp(),
         });
       }
-    } catch (_) {
-      // Best-effort review document write
-    }
+    });
   }
 }

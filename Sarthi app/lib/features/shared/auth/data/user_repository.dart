@@ -1,7 +1,9 @@
 import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:dio/dio.dart';
+import '../../data/rate_limiter.dart';
 import '../domain/app_user.dart';
 
 class UserRepository {
@@ -12,6 +14,20 @@ class UserRepository {
 
   Future<void> createUser(AppUser user) async {
     await _firestore.collection('users').doc(user.uid).set(user.toMap());
+  }
+
+  /// Creates [user] only if no document exists yet, preventing concurrent
+  /// sign-in/auto-repair calls from overwriting an existing profile.
+  Future<AppUser> createUserIfAbsent(AppUser user) async {
+    final docRef = _firestore.collection('users').doc(user.uid);
+    return _firestore.runTransaction((transaction) async {
+      final snapshot = await transaction.get(docRef);
+      if (snapshot.exists && snapshot.data() != null) {
+        return AppUser.fromMap(snapshot.data()!, snapshot.id);
+      }
+      transaction.set(docRef, user.toMap());
+      return user;
+    });
   }
 
   Future<AppUser?> getUser(String uid) async {
@@ -86,13 +102,23 @@ class UserRepository {
     String subject,
     String message,
   ) async {
-    await _firestore.collection('support_tickets').add({
-      'userId': uid,
-      'reporterRole': role,
-      'subject': subject,
-      'message': message,
-      'status': 'open',
-      'createdAt': FieldValue.serverTimestamp(),
+    final effectiveUid = FirebaseAuth.instance.currentUser?.uid ?? uid;
+    final ticketRef = _firestore.collection('support_tickets').doc();
+    await _firestore.runTransaction((transaction) async {
+      await RateLimiter.applyInTransaction(
+        _firestore,
+        transaction,
+        effectiveUid,
+        RateLimitPolicy.supportTicket,
+      );
+      transaction.set(ticketRef, {
+        'userId': uid,
+        'reporterRole': role,
+        'subject': subject,
+        'message': message,
+        'status': 'open',
+        'createdAt': FieldValue.serverTimestamp(),
+      });
     });
   }
 

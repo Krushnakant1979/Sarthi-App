@@ -20,17 +20,29 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      allow read: if signedIn();
+      // Prevent non-admin bulk enumeration; allow self reads and individual
+      // verified captain lookups required during ride dispatch and calls.
+      allow list: if isAdmin();
+      allow get: if isAdmin() ||
+        (signedIn() && request.auth.uid == uid) ||
+        (signedIn() && resource != null &&
+          resource.data.role == 'captain' &&
+          resource.data.verificationStatus == 'verified');
       allow create: if signedIn() && request.auth.uid == uid &&
         request.resource.data.role in ['user', 'captain'] &&
         request.resource.data.verificationStatus != 'verified';
       allow update: if isAdmin() ||
         (signedIn() && request.auth.uid == uid &&
-          request.resource.data.role == resource.data.role &&
+          !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['role', 'ratingScore', 'ratingCount', 'createdAt', 'uid']) &&
           request.resource.data.verificationStatus in
             [resource.data.verificationStatus, 'pending', 'pending_review']) ||
         (signedIn() && resource.data.role == 'captain' &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ratingScore', 'ratingCount']));
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['ratingScore', 'ratingCount']) &&
+          request.resource.data.ratingCount == resource.data.get('ratingCount', 0) + 1 &&
+          request.resource.data.ratingScore >= resource.data.get('ratingScore', 0) + 1 &&
+          request.resource.data.ratingScore <= resource.data.get('ratingScore', 0) + 5);
       allow delete: if isAdmin();
     }
 
@@ -39,13 +51,86 @@ service cloud.firestore {
         get(/databases/$(database)/documents/config/global_settings).data.isPlatformActive != false;
     }
 
+    function passesRateLimit(atKey) {
+      return getAfter(/databases/$(database)/documents/rate_limits/$(request.auth.uid)).data[atKey] == request.time;
+    }
+
+    function validRateLimitKeys(data) {
+      return data.keys().hasOnly([
+        'lastRideAt', 'rideWindowStart', 'rideWindowCount',
+        'lastTicketAt', 'ticketWindowStart', 'ticketWindowCount',
+        'lastEmergencyAt', 'emergencyWindowStart', 'emergencyWindowCount',
+        'lastReviewAt', 'reviewWindowStart', 'reviewWindowCount',
+        'lastIssueAt', 'issueWindowStart', 'issueWindowCount'
+      ]);
+    }
+
+    function validSlotOnCreate(atKey, winKey, cntKey, maxCount) {
+      return (!(atKey in request.resource.data) &&
+          !(winKey in request.resource.data) &&
+          !(cntKey in request.resource.data)) ||
+        (request.resource.data.get(atKey, null) == request.time &&
+          request.resource.data.get(winKey, null) == request.time &&
+          request.resource.data.get(cntKey, 0) == 1 &&
+          maxCount >= 1);
+    }
+
+    function validSlotOnUpdate(atKey, winKey, cntKey, cooldownSec, maxCount) {
+      return !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny([atKey, winKey, cntKey]) ||
+        (atKey in request.resource.data &&
+          winKey in request.resource.data &&
+          cntKey in request.resource.data &&
+          request.resource.data[atKey] == request.time &&
+          (!(atKey in resource.data) ||
+            request.time >= resource.data[atKey] + duration.value(cooldownSec, 's')) &&
+          (((!(winKey in resource.data) ||
+              !(cntKey in resource.data) ||
+              request.time >= resource.data[winKey] + duration.value(1, 'h')) &&
+            request.resource.data[winKey] == request.time &&
+            request.resource.data[cntKey] == 1) ||
+           (winKey in resource.data &&
+            cntKey in resource.data &&
+            request.time < resource.data[winKey] + duration.value(1, 'h') &&
+            request.resource.data[winKey] == resource.data[winKey] &&
+            request.resource.data[cntKey] is int &&
+            resource.data[cntKey] is int &&
+            request.resource.data[cntKey] == resource.data[cntKey] + 1 &&
+            request.resource.data[cntKey] <= maxCount)));
+    }
+
+    match /rate_limits/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if signedIn() &&
+        request.auth.uid == uid &&
+        request.resource.data.keys().size() > 0 &&
+        validRateLimitKeys(request.resource.data) &&
+        validSlotOnCreate('lastRideAt', 'rideWindowStart', 'rideWindowCount', 15) &&
+        validSlotOnCreate('lastTicketAt', 'ticketWindowStart', 'ticketWindowCount', 5) &&
+        validSlotOnCreate('lastEmergencyAt', 'emergencyWindowStart', 'emergencyWindowCount', 10) &&
+        validSlotOnCreate('lastReviewAt', 'reviewWindowStart', 'reviewWindowCount', 15) &&
+        validSlotOnCreate('lastIssueAt', 'issueWindowStart', 'issueWindowCount', 10);
+      allow update: if signedIn() &&
+        request.auth.uid == uid &&
+        validRateLimitKeys(request.resource.data) &&
+        validSlotOnUpdate('lastRideAt', 'rideWindowStart', 'rideWindowCount', 15, 15) &&
+        validSlotOnUpdate('lastTicketAt', 'ticketWindowStart', 'ticketWindowCount', 60, 5) &&
+        validSlotOnUpdate('lastEmergencyAt', 'emergencyWindowStart', 'emergencyWindowCount', 15, 10) &&
+        validSlotOnUpdate('lastReviewAt', 'reviewWindowStart', 'reviewWindowCount', 10, 15) &&
+        validSlotOnUpdate('lastIssueAt', 'issueWindowStart', 'issueWindowCount', 30, 10);
+      allow delete: if isAdmin();
+    }
+
     match /ride_requests/{rideId} {
       allow create: if signedIn() &&
         isPlatformActive() &&
         request.resource.data.userId == request.auth.uid &&
-        request.resource.data.status == 'searching';
+        request.resource.data.status == 'searching' &&
+        request.resource.data.createdAt == request.time &&
+        passesRateLimit('lastRideAt');
 
       allow read: if isAdmin() ||
+        (signedIn() && resource == null) ||
         (signedIn() && resource.data.userId == request.auth.uid) ||
         (isVerifiedCaptain() &&
           (resource.data.status == 'searching' ||
@@ -59,9 +144,9 @@ service cloud.firestore {
         return signedIn() &&
           resource.data.userId == request.auth.uid &&
           request.resource.data.status == 'cancelled' &&
-          resource.data.status in ['searching', 'accepted', 'arriving'] &&
+          resource.data.status in ['searching', 'pending', 'accepted', 'arriving'] &&
           request.resource.data.diff(resource.data).affectedKeys()
-            .hasOnly(['status', 'cancelledBy', 'cancelledAt', 'updatedAt']);
+            .hasOnly(['status', 'cancelledBy', 'cancelReason', 'cancelledAt', 'updatedAt']);
       }
 
       function riderQueueUpdate() {
@@ -121,7 +206,9 @@ service cloud.firestore {
         allow create: if isVerifiedCaptain() &&
           get(/databases/$(database)/documents/ride_requests/$(rideId)).data.assignedCaptainId == request.auth.uid &&
           request.resource.data.reportedBy == request.auth.uid &&
-          request.resource.data.reporterRole == 'captain';
+          request.resource.data.reporterRole == 'captain' &&
+          request.resource.data.createdAt == request.time &&
+          passesRateLimit('lastIssueAt');
         allow update, delete: if isAdmin();
       }
     }
@@ -145,7 +232,10 @@ service cloud.firestore {
 
     match /support_tickets/{ticketId} {
       allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
-      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow create: if signedIn() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        passesRateLimit('lastTicketAt');
       allow update, delete: if isAdmin();
     }
 
@@ -171,13 +261,19 @@ service cloud.firestore {
 
     match /reviews/{reviewId} {
       allow read: if signedIn();
-      allow create: if signedIn() && (request.resource.data.userId == request.auth.uid || request.resource.data.captainId == request.auth.uid);
+      allow create: if signedIn() &&
+        (request.resource.data.userId == request.auth.uid || request.resource.data.captainId == request.auth.uid) &&
+        request.resource.data.rating >= 1 &&
+        request.resource.data.rating <= 5 &&
+        request.resource.data.createdAt == request.time &&
+        passesRateLimit('lastReviewAt');
       allow update, delete: if isAdmin();
     }
 
     match /vehicles/{vehicleId} {
       allow read: if signedIn();
-      allow create, update: if isAdmin() || (signedIn() && request.resource.data.ownerId == request.auth.uid);
+      allow create: if isAdmin() || (signedIn() && request.resource.data.ownerId == request.auth.uid);
+      allow update: if isAdmin() || (signedIn() && resource.data.ownerId == request.auth.uid && request.resource.data.ownerId == resource.data.ownerId);
       allow delete: if isAdmin();
     }
 
@@ -188,7 +284,10 @@ service cloud.firestore {
 
     match /emergency_events/{eventId} {
       allow read: if isAdmin() || (signedIn() && (resource.data.userId == request.auth.uid || resource.data.captainId == request.auth.uid));
-      allow create: if signedIn() && (request.resource.data.userId == request.auth.uid || request.resource.data.captainId == request.auth.uid);
+      allow create: if signedIn() &&
+        (request.resource.data.userId == request.auth.uid || request.resource.data.captainId == request.auth.uid) &&
+        request.resource.data.timestamp == request.time &&
+        passesRateLimit('lastEmergencyAt');
       allow update: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
       allow delete: if isAdmin();
     }

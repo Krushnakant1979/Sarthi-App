@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../../../../core/design/tokens.dart';
+import '../../../../shared/data/rate_limiter.dart';
 import 'drag_handle.dart';
 
 class InProgressBottomSheet extends StatelessWidget {
@@ -236,21 +237,36 @@ class InProgressBottomSheet extends StatelessWidget {
                   onPressed: () async {
                     try {
                       final authUid = FirebaseAuth.instance.currentUser?.uid;
-                      await FirebaseFirestore.instance
+                      if (authUid == null) {
+                        throw StateError('Please sign in to send an SOS alert.');
+                      }
+                      final firestore = FirebaseFirestore.instance;
+                      final alertRef = firestore
                           .collection('emergency_events')
-                          .add({
-                        'rideId': rideId,
-                        'userId': authUid ?? rideData?['userId'],
-                        'captainId': captainId ?? rideData?['assignedCaptainId'],
-                        'pickupAddress': rideData?['pickupLocation'] is Map
-                            ? rideData!['pickupLocation']['address']
-                            : (rideData?['pickupAddress'] ?? 'Live Location'),
-                        'destinationAddress': rideData?['destinationLocation'] is Map
-                            ? rideData!['destinationLocation']['address']
-                            : (rideData?['destinationAddress'] ?? 'Live Destination'),
-                        'status': 'active',
-                        'reportedBy': 'rider',
-                        'timestamp': FieldValue.serverTimestamp(),
+                          .doc();
+                      await firestore.runTransaction((transaction) async {
+                        await RateLimiter.applyInTransaction(
+                          firestore,
+                          transaction,
+                          authUid,
+                          RateLimitPolicy.emergencyAlert,
+                        );
+                        transaction.set(alertRef, {
+                          'rideId': rideId,
+                          'userId': authUid,
+                          'captainId': captainId ?? rideData?['assignedCaptainId'],
+                          'pickupAddress': rideData?['pickupLocation'] is Map
+                              ? rideData!['pickupLocation']['address']
+                              : (rideData?['pickupAddress'] ?? 'Live Location'),
+                          'destinationAddress':
+                              rideData?['destinationLocation'] is Map
+                                  ? rideData!['destinationLocation']['address']
+                                  : (rideData?['destinationAddress'] ??
+                                      'Live Destination'),
+                          'status': 'active',
+                          'reportedBy': 'rider',
+                          'timestamp': FieldValue.serverTimestamp(),
+                        });
                       });
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(

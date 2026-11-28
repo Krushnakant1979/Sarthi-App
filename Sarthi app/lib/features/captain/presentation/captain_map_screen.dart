@@ -389,9 +389,9 @@ class _CaptainMapScreenState extends ConsumerState<CaptainMapScreen> {
       _lastRouteAt = DateTime.now();
       if (mounted && _updateRouteSeq == currentSeq && _navigationTarget != null) {
         setState(() {
-          _navigationDistanceMeters = route['distance_meters'] as int?;
-          _navigationDurationSeconds = route['duration_seconds'] as int?;
-          _navigationSteps = route['steps'] as List? ?? [];
+          _navigationDistanceMeters = (route['distance_meters'] as num?)?.toInt();
+          _navigationDurationSeconds = (route['duration_seconds'] as num?)?.toInt();
+          _navigationSteps = (route['steps'] as List?) ?? [];
         });
         _updateNavInstruction();
       }
@@ -717,30 +717,50 @@ class _CaptainMapScreenState extends ConsumerState<CaptainMapScreen> {
     
     Map? targetStep;
     for (var step in _navigationSteps) {
-       if (step is Map) {
-         final maneuver = step['maneuver'];
-         if (maneuver != null && maneuver['type'] != 'depart') {
-           targetStep = step;
-           break;
-         }
-       }
+      if (step is Map) {
+        final maneuver = step['maneuver'];
+        String? mType;
+        if (maneuver is Map) {
+          mType = maneuver['type']?.toString();
+        } else if (maneuver is String) {
+          mType = maneuver;
+        }
+        if (mType != null && !mType.toLowerCase().contains('depart')) {
+          targetStep = step;
+          break;
+        }
+      }
     }
-    targetStep ??= _navigationSteps.first as Map?;
+    targetStep ??= _navigationSteps.firstWhere(
+      (s) => s is Map,
+      orElse: () => null,
+    ) as Map?;
     
-    if (targetStep == null) return;
+    if (targetStep == null) {
+      if (mounted) setState(() => _currentNavInstruction = 'Follow the route');
+      return;
+    }
 
     String instruction = 'Follow the route';
-    if (targetStep['instruction'] != null && targetStep['instruction'].toString().isNotEmpty) {
-       instruction = targetStep['instruction'].toString();
-    } else if (targetStep['maneuver'] != null) {
-       final maneuver = targetStep['maneuver'];
-       final modifier = maneuver['modifier']?.toString() ?? '';
-       final name = targetStep['name']?.toString() ?? '';
-       
-       if (modifier.isNotEmpty) {
-         instruction = 'Turn ${modifier.replaceAll('_', ' ')}';
-         if (name.isNotEmpty && name != 'null') instruction += ' onto $name';
-       }
+    final stepInstr = targetStep['instruction'] ?? targetStep['instructions'];
+    if (stepInstr != null && stepInstr.toString().trim().isNotEmpty) {
+      instruction = stepInstr.toString().trim().replaceAll(RegExp(r'<[^>]*>'), '');
+    } else {
+      final maneuver = targetStep['maneuver'];
+      String modifier = '';
+      if (maneuver is Map) {
+        modifier = maneuver['modifier']?.toString() ?? '';
+      } else if (maneuver is String) {
+        modifier = maneuver.replaceAll('-', ' ');
+      }
+      final name = targetStep['name']?.toString() ?? '';
+      
+      if (modifier.isNotEmpty) {
+        instruction = modifier.toLowerCase().startsWith('turn')
+            ? modifier
+            : 'Turn ${modifier.replaceAll('_', ' ')}';
+        if (name.isNotEmpty && name != 'null') instruction += ' onto $name';
+      }
     }
     
     if (mounted) {

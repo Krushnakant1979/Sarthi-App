@@ -68,6 +68,7 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
   String _paymentMethod = 'Cash';
   String _vehicleType = 'bike';
   bool _isFetchingRoute = false;
+  bool _isSubmittingRide = false;
   bool _isRecentering = false;
   Position? _lastValidPosition;
   String _currentCityState = 'Detecting...';
@@ -80,6 +81,7 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
   // Pending route data to draw once map finishes loading
   Map<String, dynamic>? _pendingRoutePickup;
   Map<String, dynamic>? _pendingRouteDest;
+  Map<String, dynamic>? _pendingCaptainLocation;
 
   final ValueNotifier<double> _sheetExtent = ValueNotifier(0.50);
   final DraggableScrollableController _sheetController =
@@ -146,7 +148,9 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
             _routePoints = null;
             _followUser = true;
           });
+          _pendingCaptainLocation = null;
           _mapController?.clearRoute();
+          _mapController?.clearCaptainMarker();
           _mapController?.toggleNativeUserLocation(true);
           _dispatchTimer?.cancel();
           _dispatchTimer = null;
@@ -222,6 +226,22 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
 
     if (status != 'default' && status != 'searching') {
       _mapController?.toggleNativeUserLocation(true);
+      final capLoc = _pendingCaptainLocation ??
+          ref.read(assignedCaptainLocationProvider).valueOrNull;
+      if (capLoc != null && _mapController != null) {
+        final lat = (capLoc['lat'] as num?)?.toDouble();
+        final lng = (capLoc['lng'] as num?)?.toDouble();
+        final heading = (capLoc['heading'] as num?)?.toDouble() ?? 0.0;
+        final vType = (capLoc['vehicleType'] as String?) ?? _vehicleType;
+        if (lat != null && lng != null) {
+          _mapController!.updateCaptainLocation(
+            lat: lat,
+            lng: lng,
+            heading: heading,
+            vehicleType: vType,
+          );
+        }
+      }
     }
   }
 
@@ -260,7 +280,9 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
           _routePoints = null;
           _followUser = true;
         });
+        _pendingCaptainLocation = null;
         _mapController?.clearRoute();
+        _mapController?.clearCaptainMarker();
         _mapController?.toggleNativeUserLocation(true);
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -307,7 +329,9 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
               _routePoints = null;
               _followUser = true;
             });
+            _pendingCaptainLocation = null;
             _mapController?.clearRoute();
+            _mapController?.clearCaptainMarker();
             _mapController?.toggleNativeUserLocation(true);
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
@@ -493,35 +517,38 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
   }
 
   Future<void> _handleConfirmRide(WidgetRef ref) async {
+    if (_isSubmittingRide) return;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return;
 
-    // Prevent duplicate bookings if an active ride already exists
-    final repo = ref.read(rideRepositoryProvider);
-    final existingActiveRide = ref.read(activeRideProvider).valueOrNull ??
-        await repo.getActiveRide(uid);
-    if (existingActiveRide != null) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('You already have an active ride request in progress.'),
-          backgroundColor: Color(0xFF1E293B),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-      _restoreActiveRide(existingActiveRide);
-      return;
-    }
-
-    double? pLat = (_pickupLocation?['lat'] as num?)?.toDouble();
-    double? pLng = (_pickupLocation?['lng'] as num?)?.toDouble();
-    if (pLat == null || pLng == null) {
-      final pos = await _locationService.getCurrentPosition();
-      if (pos != null) {
-        pLat = pos.latitude;
-        pLng = pos.longitude;
+    _isSubmittingRide = true;
+    try {
+      // Prevent duplicate bookings if an active ride already exists
+      final repo = ref.read(rideRepositoryProvider);
+      final existingActiveRide = ref.read(activeRideProvider).valueOrNull ??
+          await repo.getActiveRide(uid);
+      if (existingActiveRide != null) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('You already have an active ride request in progress.'),
+            backgroundColor: Color(0xFF1E293B),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        _restoreActiveRide(existingActiveRide);
+        return;
       }
-    }
+
+      double? pLat = (_pickupLocation?['lat'] as num?)?.toDouble();
+      double? pLng = (_pickupLocation?['lng'] as num?)?.toDouble();
+      if (pLat == null || pLng == null) {
+        final pos = await _locationService.getCurrentPosition();
+        if (pos != null) {
+          pLat = pos.latitude;
+          pLng = pos.longitude;
+        }
+      }
 
       if (pLat == null || pLng == null) return;
 
@@ -548,7 +575,6 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
       }
 
       try {
-        final repo = ref.read(rideRepositoryProvider);
         final rider = ref.read(currentUserProvider).value;
         final pickupAddress =
             _pickupLocation?['description'] ??
@@ -592,6 +618,9 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
           SnackBar(content: Text('Failed to request ride: $e')),
         );
       }
+    } finally {
+      _isSubmittingRide = false;
+    }
   }
 
   Future<void> _handleOfferTap() async {
@@ -652,15 +681,35 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
   @override
 
   Widget build(BuildContext context) {
-    // Listen for captain's live location updates to move their marker on the map!
-    ref.listen(assignedCaptainLocationProvider, (previous, next) {
-      final loc = next.value;
-      if (loc != null && _mapController != null) {
-        final lat = (loc['lat'] as num).toDouble();
-        final lng = (loc['lng'] as num).toDouble();
-        _mapController!.addMarker(lat, lng, isCaptain: true);
-      }
-    });
+    // Listen for captain's live location updates to move their marker smoothly on the map!
+    ref.listen<AsyncValue<Map<String, dynamic>?>>(
+      assignedCaptainLocationProvider,
+      (previous, next) {
+        final loc = next.value;
+        if (loc != null) {
+          final lat = (loc['lat'] as num?)?.toDouble();
+          final lng = (loc['lng'] as num?)?.toDouble();
+          final heading = (loc['heading'] as num?)?.toDouble() ?? 0.0;
+          final vehicleType = (loc['vehicleType'] as String?) ?? _vehicleType;
+
+          if (lat != null && lng != null) {
+            if (_mapController != null) {
+              _mapController!.updateCaptainLocation(
+                lat: lat,
+                lng: lng,
+                heading: heading,
+                vehicleType: vehicleType,
+              );
+            } else {
+              _pendingCaptainLocation = loc;
+            }
+          }
+        } else if (loc == null && previous?.value != null) {
+          _pendingCaptainLocation = null;
+          _mapController?.clearCaptainMarker();
+        }
+      },
+    );
 
     final double? pLat = (_pickupLocation?['lat'] as num?)?.toDouble() ??
         _lastValidPosition?.latitude;
@@ -671,6 +720,30 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
         _bookingState == 'arriving' ||
         _bookingState == 'arrived' ||
         _bookingState == 'in_progress';
+
+    // Actively watch assigned captain location during an active trip
+    final assignedCaptainAsync = isTripActive
+        ? ref.watch(assignedCaptainLocationProvider)
+        : null;
+    final currentCaptainLoc = assignedCaptainAsync?.valueOrNull;
+
+    if (isTripActive && currentCaptainLoc != null && _mapController != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _mapController == null) return;
+        final lat = (currentCaptainLoc['lat'] as num?)?.toDouble();
+        final lng = (currentCaptainLoc['lng'] as num?)?.toDouble();
+        final heading = (currentCaptainLoc['heading'] as num?)?.toDouble() ?? 0.0;
+        final vehicleType = (currentCaptainLoc['vehicleType'] as String?) ?? _vehicleType;
+        if (lat != null && lng != null) {
+          _mapController!.updateCaptainLocation(
+            lat: lat,
+            lng: lng,
+            heading: heading,
+            vehicleType: vehicleType,
+          );
+        }
+      });
+    }
 
     // Stream nearest online, available vehicles matching selected ride type
     final nearbyQuery = (!isTripActive && pLat != null && pLng != null)
@@ -740,7 +813,9 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
           _bookingState = 'default';
           _followUser = true;
         });
+        _pendingCaptainLocation = null;
         _mapController?.clearRoute();
+        _mapController?.clearCaptainMarker();
         _mapController?.toggleNativeUserLocation(true);
         if (newStatus == 'cancelled') {
           final cancelledBy = next.value?.data()?['cancelledBy'];
@@ -889,6 +964,25 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
                                   activeDoc['destination'] as Map<String, dynamic>,
                                 ));
                               }
+                            }
+
+                            // If captain location is pending or already available on mapReady, plot captain marker now
+                            final capLoc = _pendingCaptainLocation ??
+                                ref.read(assignedCaptainLocationProvider).valueOrNull;
+                            if (capLoc != null) {
+                              final lat = (capLoc['lat'] as num?)?.toDouble();
+                              final lng = (capLoc['lng'] as num?)?.toDouble();
+                              final heading = (capLoc['heading'] as num?)?.toDouble() ?? 0.0;
+                              final vType = (capLoc['vehicleType'] as String?) ?? _vehicleType;
+                              if (lat != null && lng != null) {
+                                controller.updateCaptainLocation(
+                                  lat: lat,
+                                  lng: lng,
+                                  heading: heading,
+                                  vehicleType: vType,
+                                );
+                              }
+                              _pendingCaptainLocation = null;
                             }
 
                             // If not in an active ride, center camera directly on user's location ONCE
@@ -1206,27 +1300,40 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
                                   Widget stateContent;
                                   if (displayState == 'searching') {
                                     stateContent = SearchingBottomSheet(
-                                      onCancelRequest: () {
+                                      onCancelRequest: () async {
+                                        final messenger = ScaffoldMessenger.of(context);
                                         final effectiveRideId = rideId ??
                                             ref.read(currentRideIdProvider) ??
                                             ref.read(activeRideProvider).valueOrNull?['id'];
                                         if (effectiveRideId != null) {
-                                          ref
-                                              .read(rideRepositoryProvider)
-                                              .updateRideStatus(
-                                                effectiveRideId,
-                                                'cancelled',
-                                                extraData: {
-                                                  'cancelledBy': 'user',
-                                                  'cancelledAt': FieldValue.serverTimestamp(),
-                                                  'updatedAt': FieldValue.serverTimestamp(),
-                                                },
+                                          try {
+                                            await ref
+                                                .read(rideRepositoryProvider)
+                                                .updateRideStatus(
+                                                  effectiveRideId,
+                                                  'cancelled',
+                                                  extraData: {
+                                                    'cancelledBy': 'user',
+                                                    'cancelledAt': FieldValue.serverTimestamp(),
+                                                    'updatedAt': FieldValue.serverTimestamp(),
+                                                  },
+                                                );
+                                          } catch (e) {
+                                            if (mounted) {
+                                              messenger.showSnackBar(
+                                                SnackBar(
+                                                  content: Text('Could not cancel ride: $e'),
+                                                ),
                                               );
+                                            }
+                                            return;
+                                          }
                                           ref.read(currentRideIdProvider.notifier).state = null;
                                         }
                                         _dispatchTimer?.cancel();
                                         _dispatchTimer = null;
                                         _dispatchRideId = null;
+                                        if (!mounted) return;
                                         setState(() {
                                           _bookingState = 'default';
                                           _destination = null;
@@ -1248,6 +1355,7 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
                                       status: displayState,
                                       captainId: rideData?['assignedCaptainId'],
                                       onCancelRide: () async {
+                                        final messenger = ScaffoldMessenger.of(context);
                                         final effectiveRideId = rideId ??
                                             ref.read(currentRideIdProvider) ??
                                             ref.read(activeRideProvider).valueOrNull?['id'];
@@ -1279,16 +1387,28 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
                                           ),
                                         );
                                         if (confirmed == true) {
-                                          ref.read(rideRepositoryProvider).updateRideStatus(
-                                            effectiveRideId,
-                                            'cancelled',
-                                            extraData: {
-                                              'cancelledBy': 'user',
-                                              'cancelledAt': FieldValue.serverTimestamp(),
-                                              'updatedAt': FieldValue.serverTimestamp(),
-                                            },
-                                          );
+                                          try {
+                                            await ref.read(rideRepositoryProvider).updateRideStatus(
+                                              effectiveRideId,
+                                              'cancelled',
+                                              extraData: {
+                                                'cancelledBy': 'user',
+                                                'cancelledAt': FieldValue.serverTimestamp(),
+                                                'updatedAt': FieldValue.serverTimestamp(),
+                                              },
+                                            );
+                                          } catch (e) {
+                                            if (mounted) {
+                                              messenger.showSnackBar(
+                                                SnackBar(
+                                                  content: Text('Could not cancel ride: $e'),
+                                                ),
+                                              );
+                                            }
+                                            return;
+                                          }
                                           ref.read(currentRideIdProvider.notifier).state = null;
+                                          if (!mounted) return;
                                           setState(() {
                                             _bookingState = 'default';
                                             _destination = null;
@@ -1297,7 +1417,9 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
                                             _routePoints = null;
                                             _followUser = true;
                                           });
+                                          _pendingCaptainLocation = null;
                                           _mapController?.clearRoute();
+                                          _mapController?.clearCaptainMarker();
                                           _mapController?.toggleNativeUserLocation(true);
                                         }
                                       },
@@ -1329,7 +1451,9 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
                                           _discountAmount = null;
                                           _followUser = true;
                                         });
+                                        _pendingCaptainLocation = null;
                                         _mapController?.clearRoute();
+                                        _mapController?.clearCaptainMarker();
                                         _mapController?.toggleNativeUserLocation(true);
                                       },
                                       onRateCaptain: (captainId, {rideId, captainName}) {
@@ -2468,8 +2592,8 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
           final cabRules = rulesList[3];
 
           setState(() {
-            _distanceMeters = route['distance_meters'] as int;
-            _durationSeconds = route['duration_seconds'] as int;
+            _distanceMeters = (route['distance_meters'] as num?)?.toInt() ?? 0;
+            _durationSeconds = (route['duration_seconds'] as num?)?.toInt() ?? 0;
             _routePolyline = polyStr;
             _routePoints = pointsList;
             FareBreakdown getFare(Map<String, dynamic>? rules) {
@@ -2554,7 +2678,9 @@ class _MapHomeScreenState extends ConsumerState<MapHomeScreen>
       final pts = routeData['points'] as List<dynamic>?;
 
       if (polyStr != null && pts != null && context.mounted) {
-        final pointsList = pts.cast<Map<String, dynamic>>();
+        final pointsList = pts
+            .map((p) => Map<String, dynamic>.from(p as Map))
+            .toList();
         setState(() {
           _routePolyline = polyStr;
           _routePoints = pointsList;
